@@ -1,0 +1,6 @@
+{
+  "name": "Zoro Motion - Video Editor",
+  "description": "Next-gen mobile and desktop video editing suite with multi-track timeline, keyframe motion, visual FX, color grading, AI script lab, and 4K Ultra export.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
