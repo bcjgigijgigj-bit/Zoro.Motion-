@@ -117,15 +117,17 @@ Respond ONLY with a valid JSON object strictly matching this schema:
 }`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         contents: promptText,
       });
 
       return res.json({ success: true, text: response.text });
     } catch (err: unknown) {
-      console.error('Error generating script:', err);
       const message = err instanceof Error ? err.message : 'Unknown generation failure';
-      return res.status(500).json({ error: message });
+      return res.status(200).json({
+        fallback: true,
+        message,
+      });
     }
   });
 

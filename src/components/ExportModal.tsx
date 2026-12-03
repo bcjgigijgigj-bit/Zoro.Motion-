@@ -2,7 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { X, CheckCircle, Download, Share2, Sparkles, Cpu } from 'lucide-react';
 import { playSoundEffect } from '../utils/audioSynthesizer';
 import { ExportSettings, ExportFileFormat, VideoProject } from '../types';
-import { getAspectRatioDimensions, getColorFilterString, getTextAnimationStyle } from '../utils/editorLogic';
+import {
+  getAspectRatioDimensions,
+  getColorFilterString,
+  getTextAnimationStyle,
+  interpolateKeyframe,
+} from '../utils/editorLogic';
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -154,13 +159,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           if (clipImg) {
             ctx.save();
             ctx.filter = getColorFilterString(activeClip.colorAdjustments, activeClip.qualityEnhance);
-            ctx.globalAlpha = (activeClip.opacity ?? 100) / 100;
+            if (activeClip.blendMode && activeClip.blendMode !== 'normal') {
+              ctx.globalCompositeOperation = activeClip.blendMode as GlobalCompositeOperation;
+            }
             const tr = activeClip.transform || { x: 0, y: 0, scale: 1, rotation: 0 };
-            ctx.translate(W / 2 + tr.x * (W / 394), Hh / 2 + tr.y * (Hh / 670));
-            ctx.rotate(((tr.rotation + (activeClip.baseRotation || 0)) * Math.PI) / 180);
+            const kf = interpolateKeyframe(activeClip.keyframes, simTime);
+            ctx.globalAlpha = ((activeClip.opacity ?? 100) / 100) * kf.opacity;
+            ctx.translate(
+              W / 2 + (tr.x + kf.x) * (W / 394),
+              Hh / 2 + (tr.y + kf.y) * (Hh / 670)
+            );
+            ctx.rotate(((tr.rotation + kf.rotation + (activeClip.baseRotation || 0)) * Math.PI) / 180);
             ctx.scale(
-              tr.scale * (activeClip.flipHorizontal ? -1 : 1),
-              tr.scale * (activeClip.flipVertical ? -1 : 1)
+              tr.scale * kf.scale * (activeClip.flipHorizontal ? -1 : 1),
+              tr.scale * kf.scale * (activeClip.flipVertical ? -1 : 1)
             );
             const ratio = Math.min(W / clipImg.width, Hh / clipImg.height);
             const dw = clipImg.width * ratio;
@@ -182,6 +194,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           const ovImg = imgCache.get(ov.thumbnailUrl || ov.mediaUrl);
           if (!ovImg) continue;
           ctx.save();
+          if (ov.blendMode && ov.blendMode !== 'normal') {
+            ctx.globalCompositeOperation = ov.blendMode as GlobalCompositeOperation;
+          }
           ctx.translate(W / 2 + ov.x * scaleFactor, Hh / 2 + ov.y * scaleFactor);
           ctx.rotate((ov.rotation * Math.PI) / 180);
           ctx.globalAlpha = ov.opacity / 100;

@@ -23,6 +23,12 @@ import {
   pushHistoryState,
   undoHistoryState,
   redoHistoryState,
+  findClosestKeyframeIndex,
+  toggleClipKeyframeAtTime,
+  upsertClipKeyframeProperty,
+  retimeClipKeyframe,
+  getAdjacentKeyframeTime,
+  reflowTimelineClips,
   Keyframe,
   VideoClip,
 } from './editorLogic';
@@ -356,6 +362,19 @@ test('getTextAnimationStyle computes fade, zoom, slide_up, typewriter, and pop c
   const typeMid = getTextAnimationStyle({ ...base, animation: 'typewriter' }, 1.5);
   assert.ok(typeMid.displayText.length < 'HELLO WORLD'.length);
   assert.ok(typeMid.displayText.length >= 1);
+
+  const laser = getTextAnimationStyle({ ...base, animation: 'laser_cut' }, 1.3);
+  assert.ok(laser.clipPath?.includes('inset('));
+  assert.ok(laser.transform.includes('translateX('));
+
+  const dust = getTextAnimationStyle({ ...base, animation: 'golden_dust' }, 1.3);
+  assert.ok(dust.filter?.includes('blur('));
+
+  const wipeRight = getTextAnimationStyle({ ...base, animation: 'wipe_right' }, 1.3);
+  assert.ok(wipeRight.clipPath?.includes('inset('));
+
+  const pulse = getTextAnimationStyle({ ...base, animation: 'pulse_loop' }, 2.2);
+  assert.ok(pulse.transform.includes('scale('));
 });
 
 test('getClipMaskStyle supports rounded and cinema masks and hue filter works', () => {
@@ -368,5 +387,71 @@ test('getClipMaskStyle supports rounded and cinema masks and hue filter works', 
   assert.ok(hued.includes('hue-rotate(90.0deg)'));
   assert.ok(hued.includes('sepia(30.0%)'));
 });
+
+test('timeline keyframe helpers toggle, upsert, retime, navigate, and reflow keyframes cleanly', () => {
+  const clip: VideoClip = {
+    id: 'c_kf',
+    name: 'Keyframe Clip',
+    sourceUrl: '',
+    thumbnailUrl: '',
+    startTime: 2,
+    duration: 6,
+    sourceOffset: 0,
+    speed: 1,
+    volume: 100,
+    colorAdjustments: { ...DEFAULT_COLOR_ADJUSTMENTS },
+    keyframes: [],
+  };
+
+  // Toggling outside clip end clamps to clip bounds [2, 8]
+  const add1 = toggleClipKeyframeAtTime(clip, 10);
+  assert.equal(add1.added, true);
+  assert.equal(add1.keyframeTime, 8);
+  assert.equal(add1.clip.keyframes.length, 1);
+
+  // Upsert creates a keyframe at t=4 with scale=1.5, rotation=30
+  const up1 = upsertClipKeyframeProperty(add1.clip, 4, { x: 40, y: -20, scale: 1.5, rotation: 30 });
+  assert.equal(up1.keyframeTime, 4);
+  assert.equal(up1.clip.keyframes.length, 2);
+  assert.equal(up1.clip.keyframes[0].time, 4);
+  assert.equal(up1.clip.keyframes[0].rotation, 30);
+
+  // Closest keyframe detection matches within tolerance and picks closest
+  assert.equal(findClosestKeyframeIndex(up1.clip.keyframes, 4.08), 0);
+  assert.equal(findClosestKeyframeIndex(up1.clip.keyframes, 7.95), 1);
+  assert.equal(findClosestKeyframeIndex(up1.clip.keyframes, 6.0), -1);
+
+  // Updating near existing keyframe edits it rather than adding duplicate
+  const up2 = upsertClipKeyframeProperty(up1.clip, 4.05, { rotation: 60 });
+  assert.equal(up2.clip.keyframes.length, 2);
+  assert.equal(up2.clip.keyframes[0].rotation, 60);
+
+  // Adjacent navigation
+  assert.equal(getAdjacentKeyframeTime(up2.clip.keyframes, 4, 'next'), 8);
+  assert.equal(getAdjacentKeyframeTime(up2.clip.keyframes, 8, 'prev'), 4);
+  assert.equal(getAdjacentKeyframeTime(up2.clip.keyframes, 8, 'next'), null);
+
+  // Retiming keyframe updates timestamp and re-sorts order if crossed
+  const retimed = retimeClipKeyframe(up2.clip, 1, 3);
+  assert.equal(retimed.keyframeTime, 3);
+  assert.equal(retimed.newIndex, 0);
+  assert.equal(retimed.clip.keyframes[0].time, 3);
+  assert.equal(retimed.clip.keyframes[1].time, 4);
+
+  // Toggling at existing keyframe removes it
+  const removed = toggleClipKeyframeAtTime(retimed.clip, 3.05);
+  assert.equal(removed.added, false);
+  assert.equal(removed.clip.keyframes.length, 1);
+  assert.equal(removed.clip.keyframes[0].time, 4);
+
+  // Reflow shifts keyframe timestamps along with clip startTime
+  const reflowed = reflowTimelineClips([
+    { ...clip, id: 'c_first', startTime: 0, duration: 5, keyframes: [] },
+    removed.clip,
+  ]);
+  assert.equal(reflowed[1].startTime, 5);
+  assert.equal(reflowed[1].keyframes[0].time, 7);
+});
+
 
 

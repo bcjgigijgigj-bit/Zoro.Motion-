@@ -106,7 +106,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
           aria-pressed={showBookmarksOnly}
           onClick={() => setShowBookmarksOnly((v) => !v)}
           className={`pb-2 shrink-0 transition cursor-pointer ${
-            showBookmarksOnly ? 'text-[#2ee5c8]' : 'text-zinc-400 hover:text-white'
+            showBookmarksOnly ? 'text-purple-400' : 'text-zinc-400 hover:text-white'
           }`}
         >
           <Bookmark size={16} fill={showBookmarksOnly ? 'currentColor' : 'none'} />
@@ -129,7 +129,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
               >
                 {cat}
                 {selected && (
-                  <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-[#2ee5c8]" />
+                  <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-purple-500" />
                 )}
               </button>
             );
@@ -156,7 +156,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
                     isActive
                       ? isNone
                         ? 'ring-2 ring-white'
-                        : 'ring-2 ring-[#2ee5c8]'
+                        : 'ring-2 ring-purple-500'
                       : isNone
                       ? 'ring-1 ring-[#35353c] group-hover:ring-zinc-400'
                       : 'ring-1 ring-[#2e2e34] group-hover:ring-zinc-500'
@@ -176,7 +176,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
                         className="w-full h-full object-cover"
                       />
                       <div className="absolute inset-0 bg-gradient-to-tr from-black/75 via-black/25 to-transparent flex items-end justify-end p-1.5">
-                        <span className="text-[9px] font-mono-tabular font-bold px-1.5 py-0.5 rounded bg-black/70 text-[#2ee5c8]">
+                        <span className="text-[9px] font-mono-tabular font-bold px-1.5 py-0.5 rounded bg-black/70 text-purple-300">
                           {tr.badge}
                         </span>
                       </div>
@@ -224,7 +224,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
             }
             className="flex-1 max-w-[120px] studio-slider bg-[#2b2b30]"
           />
-          <span className="text-[11px] font-mono-tabular text-[#2ee5c8] shrink-0">
+          <span className="text-[11px] font-mono-tabular text-purple-300 shrink-0">
             {activeDuration.toFixed(1)}s
           </span>
         </div>
@@ -251,7 +251,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
               onClick={() => toggleBookmark(activeType)}
               className={`p-1.5 rounded-lg border transition cursor-pointer ${
                 bookmarkedIds.includes(activeType)
-                  ? 'border-[#2ee5c8] text-[#2ee5c8] bg-[#2ee5c8]/10'
+                  ? 'border-purple-500 text-purple-300 bg-purple-500/15'
                   : 'border-[#32323a] text-zinc-300 bg-[#232328]'
               }`}
             >
@@ -261,7 +261,7 @@ export const TransitionLibraryPanel: React.FC<TransitionLibraryPanelProps> = ({
           <button
             type="button"
             onClick={() => onPreviewCut(targetClip)}
-            className="text-[11px] bg-[#2ee5c8] hover:bg-[#49ebd2] text-black font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition cursor-pointer"
+            className="text-[11px] bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] hover:brightness-110 text-white font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition cursor-pointer"
           >
             <Play size={10} className="fill-current" />
             Preview

@@ -44,6 +44,7 @@ export interface ColorAdjustments {
   lut?: string;
   lutIntensity?: number; // 0 to 100
   hsl?: Partial<Record<HslChannel, HslAdjustment>>;
+  effectsStack?: import('./colorEffectsStack').LayerEffectItem[];
 }
 
 export type TransitionType =
@@ -73,7 +74,8 @@ export type TransitionType =
   | 'pull_up'
   | 'pull_in_2'
   | 'pull_in'
-  | 'pull_out';
+  | 'pull_out'
+  | (string & {});
 
 export interface ClipTransition {
   type: TransitionType;
@@ -112,6 +114,77 @@ export interface ClipTransform {
   rotation: number; // -180 to 180
 }
 
+export type BlendMode =
+  | 'normal'
+  | 'darken'
+  | 'multiply'
+  | 'color-burn'
+  | 'linear-burn'
+  | 'darker-color'
+  | 'lighten'
+  | 'screen'
+  | 'color-dodge'
+  | 'linear-dodge'
+  | 'overlay'
+  | 'soft-light'
+  | 'hard-light'
+  | 'soft-overlay'
+  | 'vivid-light'
+  | 'linear-light'
+  | 'difference'
+  | 'exclusion'
+  | 'subtract'
+  | 'divide';
+
+export function toCssMixBlendMode(
+  mode?: BlendMode
+):
+  | 'normal'
+  | 'darken'
+  | 'multiply'
+  | 'color-burn'
+  | 'lighten'
+  | 'screen'
+  | 'color-dodge'
+  | 'overlay'
+  | 'soft-light'
+  | 'hard-light'
+  | 'difference'
+  | 'exclusion' {
+  switch (mode) {
+    case 'linear-burn':
+      return 'color-burn';
+    case 'darker-color':
+      return 'darken';
+    case 'linear-dodge':
+      return 'color-dodge';
+    case 'soft-overlay':
+      return 'soft-light';
+    case 'vivid-light':
+    case 'linear-light':
+      return 'hard-light';
+    case 'subtract':
+      return 'difference';
+    case 'divide':
+      return 'exclusion';
+    case 'darken':
+    case 'multiply':
+    case 'color-burn':
+    case 'lighten':
+    case 'screen':
+    case 'color-dodge':
+    case 'overlay':
+    case 'soft-light':
+    case 'hard-light':
+    case 'difference':
+    case 'exclusion':
+    case 'normal':
+      return mode;
+    default:
+      return 'normal';
+  }
+}
+
 export interface VideoClip {
   id: string;
   name: string;
@@ -138,13 +211,37 @@ export interface VideoClip {
   effectSpeed?: number; // 0.1 to 2.5
   effectRange?: number; // 0 to 100
   transitionOut?: ClipTransition;
-  blendMode?: 'normal' | 'screen' | 'multiply' | 'overlay' | 'lighten';
+  blendMode?: BlendMode;
   maskShape?: MaskShape;
   maskInvert?: boolean;
   animation?: ClipAnimation;
   qualityEnhance?: QualityEnhanceSettings;
   transform?: ClipTransform;
 }
+
+export type TextAnimationId =
+  | 'none'
+  | 'fade'
+  | 'slide_up'
+  | 'zoom'
+  | 'typewriter'
+  | 'bounce'
+  | 'pop'
+  | 'laser_cut'
+  | 'golden_dust'
+  | 'blur_wipe_right'
+  | 'snow_flutter'
+  | 'prairie_fire'
+  | 'wipe_right'
+  | 'snow_light_blur'
+  | 'fade_out'
+  | 'zoom_out'
+  | 'wipe_left'
+  | 'blur_out'
+  | 'pulse_loop'
+  | 'float_loop'
+  | 'flash_glow'
+  | 'shake_loop';
 
 export interface TextOverlay {
   id: string;
@@ -169,7 +266,9 @@ export interface TextOverlay {
   letterSpacing?: number;
   textAlign?: 'left' | 'center' | 'right';
   textEffect?: string;
-  animation: 'none' | 'fade' | 'slide_up' | 'zoom' | 'typewriter' | 'bounce' | 'pop';
+  bubbleStyle?: string;
+  animation: TextAnimationId;
+  animationDuration?: number;
   keyframes: Keyframe[];
   isCaption?: boolean;
 }
@@ -440,13 +539,158 @@ export function interpolateKeyframe(
   return defaultValues;
 }
 
+export const KEYFRAME_MATCH_TOLERANCE = 0.15;
+
+export function clampTimeToClip(
+  clip: Pick<VideoClip, 'startTime' | 'duration'>,
+  time: number
+): number {
+  const minT = clip.startTime;
+  const maxT = clip.startTime + clip.duration;
+  return Number(clamp(time, minT, maxT).toFixed(2));
+}
+
+export function findClosestKeyframeIndex(
+  keyframes: Keyframe[],
+  time: number,
+  tolerance: number = KEYFRAME_MATCH_TOLERANCE
+): number {
+  if (!keyframes || keyframes.length === 0) return -1;
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < keyframes.length; i++) {
+    const dist = Math.abs(keyframes[i].time - time);
+    if (dist <= tolerance && dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+export function toggleClipKeyframeAtTime(
+  clip: VideoClip,
+  time: number
+): { clip: VideoClip; added: boolean; keyframeTime: number } {
+  const clampedTime = clampTimeToClip(clip, time);
+  const existingIdx = findClosestKeyframeIndex(clip.keyframes, clampedTime);
+
+  if (existingIdx >= 0) {
+    const removedTime = clip.keyframes[existingIdx].time;
+    const nextKfs = clip.keyframes.filter((_, idx) => idx !== existingIdx);
+    return {
+      clip: { ...clip, keyframes: nextKfs },
+      added: false,
+      keyframeTime: removedTime,
+    };
+  }
+
+  const sampled = interpolateKeyframe(clip.keyframes, clampedTime);
+  const newKf: Keyframe = {
+    ...sampled,
+    time: clampedTime,
+    easing: sampled.easing || 'ease_in_out',
+  };
+  const nextKfs = [...clip.keyframes, newKf].sort((a, b) => a.time - b.time);
+  return {
+    clip: { ...clip, keyframes: nextKfs },
+    added: true,
+    keyframeTime: clampedTime,
+  };
+}
+
+export function upsertClipKeyframeProperty(
+  clip: VideoClip,
+  time: number,
+  patch: Partial<Keyframe>
+): { clip: VideoClip; keyframeTime: number } {
+  const clampedTime = clampTimeToClip(clip, time);
+  const nextKfs = [...clip.keyframes];
+  const existingIdx = findClosestKeyframeIndex(nextKfs, clampedTime);
+
+  if (existingIdx >= 0) {
+    const target = nextKfs[existingIdx];
+    nextKfs[existingIdx] = { ...target, ...patch };
+    return {
+      clip: { ...clip, keyframes: nextKfs },
+      keyframeTime: nextKfs[existingIdx].time,
+    };
+  }
+
+  const sampled = interpolateKeyframe(nextKfs, clampedTime);
+  const created: Keyframe = {
+    ...sampled,
+    easing: sampled.easing || 'ease_in_out',
+    ...patch,
+    time: clampedTime,
+  };
+  nextKfs.push(created);
+  nextKfs.sort((a, b) => a.time - b.time);
+  return {
+    clip: { ...clip, keyframes: nextKfs },
+    keyframeTime: clampedTime,
+  };
+}
+
+export function retimeClipKeyframe(
+  clip: VideoClip,
+  keyframeIndex: number,
+  targetTime: number
+): { clip: VideoClip; keyframeTime: number; newIndex: number } {
+  if (keyframeIndex < 0 || keyframeIndex >= clip.keyframes.length) {
+    return { clip, keyframeTime: clampTimeToClip(clip, targetTime), newIndex: -1 };
+  }
+  const clamped = clampTimeToClip(clip, targetTime);
+  const targetKf = { ...clip.keyframes[keyframeIndex], time: clamped };
+  const tagged = clip.keyframes.map((kf, idx) => ({
+    kf: idx === keyframeIndex ? targetKf : kf,
+    isTarget: idx === keyframeIndex,
+  }));
+  tagged.sort((a, b) => a.kf.time - b.kf.time);
+  const newIndex = tagged.findIndex((item) => item.isTarget);
+  return {
+    clip: { ...clip, keyframes: tagged.map((item) => item.kf) },
+    keyframeTime: clamped,
+    newIndex,
+  };
+}
+
+export function getAdjacentKeyframeTime(
+  keyframes: Keyframe[],
+  currentTime: number,
+  direction: 'prev' | 'next'
+): number | null {
+  if (!keyframes || keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.time - b.time);
+  const eps = 0.05;
+  if (direction === 'prev') {
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      if (sorted[i].time < currentTime - eps) return sorted[i].time;
+    }
+    return null;
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].time > currentTime + eps) return sorted[i].time;
+  }
+  return null;
+}
+
 /**
  * Computes normalized clip start times sequentially on a ripple timeline.
  */
 export function reflowTimelineClips(clips: VideoClip[]): VideoClip[] {
   let cursor = 0;
   return clips.map((clip) => {
-    const next = { ...clip, startTime: Number(cursor.toFixed(2)) };
+    const nextStart = Number(cursor.toFixed(2));
+    const delta = nextStart - clip.startTime;
+    const nextKeyframes =
+      Math.abs(delta) > 0.001 && clip.keyframes?.length
+        ? clip.keyframes.map((kf) => ({
+            ...kf,
+            time: Number(clamp(kf.time + delta, nextStart, nextStart + clip.duration).toFixed(2)),
+          }))
+        : clip.keyframes;
+    const next = { ...clip, startTime: nextStart, keyframes: nextKeyframes };
     cursor += clip.duration;
     return next;
   });
@@ -504,7 +748,8 @@ export function temperatureToKelvin(temperature: number = 0): number {
  */
 export function getColorFilterString(
   adj: ColorAdjustments,
-  qualityEnhance?: QualityEnhanceSettings
+  qualityEnhance?: QualityEnhanceSettings,
+  customLutFilter?: string
 ): string {
   const expMult = exposureToMultiplier(adj.exposure ?? 0);
   let brightness = ((adj.brightness ?? 100) / 100) * expMult;
@@ -659,6 +904,11 @@ export function getColorFilterString(
         break;
       case 'drama':
         filter += ` grayscale(${(50 * lutWeight).toFixed(0)}%) contrast(${(1 + 0.5 * lutWeight).toFixed(2)}) brightness(${(1 - 0.1 * lutWeight).toFixed(2)})`;
+        break;
+      default:
+        if (customLutFilter && customLutFilter !== 'none') {
+          filter += ` ${customLutFilter}`;
+        }
         break;
     }
   }
@@ -992,8 +1242,54 @@ export function getTransitionTransformStyle(
         transform: `scale(${(1 - progress * 0.45).toFixed(3)})`,
         flashOpacity: 0,
       };
-    default:
-      return { opacity: 1, transform: '', flashOpacity: 0 };
+    default: {
+      const id = String(tOut.type).toLowerCase();
+      if (id.includes('pull') || id.includes('zoom') || id.includes('push') || id.includes('punch') || id.includes('warp')) {
+        const dir = id.includes('out') || id.includes('back') ? -1 : 1;
+        return {
+          opacity: 1 - progress * 0.35,
+          transform: `scale(${(1 + dir * progress * 0.58).toFixed(3)})`,
+          flashOpacity: id.includes('flash') ? Math.sin(progress * Math.PI) * 0.7 : 0,
+        };
+      }
+      if (id.includes('whip') || id.includes('slide') || id.includes('pan') || id.includes('swipe')) {
+        const axisY = id.includes('up') || id.includes('down');
+        const sign = id.includes('left') || id.includes('up') ? -1 : 1;
+        const dist = (sign * progress * 145).toFixed(1);
+        return {
+          opacity: 1 - progress * 0.32,
+          transform: axisY ? `translateY(${dist}px)` : `translateX(${dist}px)`,
+          flashOpacity: 0,
+        };
+      }
+      if (id.includes('spin') || id.includes('roll') || id.includes('twist') || id.includes('flip') || id.includes('swirl') || id.includes('vortex')) {
+        const deg = (id.includes('ccw') || id.includes('left') ? -1 : 1) * progress * 180;
+        return {
+          opacity: 1 - progress * 0.35,
+          transform: `rotate(${deg.toFixed(1)}deg) scale(${(1 + progress * 0.25).toFixed(2)})`,
+          flashOpacity: 0,
+        };
+      }
+      if (id.includes('flash') || id.includes('flare') || id.includes('burn') || id.includes('glow') || id.includes('prism') || id.includes('strobe') || id.includes('beam') || id.includes('sun')) {
+        return {
+          opacity: 1 - progress * 0.25,
+          transform: `scale(${(1 + Math.sin(progress * Math.PI) * 0.14).toFixed(3)})`,
+          flashOpacity: Math.sin(progress * Math.PI) * 0.78,
+        };
+      }
+      if (id.includes('glitch') || id.includes('rgb') || id.includes('crt') || id.includes('shake') || id.includes('shatter') || id.includes('scan')) {
+        return {
+          opacity: progress > 0.75 ? 0.55 : 1,
+          transform: `translate(${(Math.sin(progress * 36) * 10).toFixed(1)}px, ${(Math.cos(progress * 28) * 5).toFixed(1)}px) skewX(${(progress * 8).toFixed(1)}deg)`,
+          flashOpacity: progress > 0.8 ? 0.35 : 0,
+        };
+      }
+      return {
+        opacity: 1 - progress * 0.75,
+        transform: `scale(${(1 + progress * 0.08).toFixed(3)})`,
+        flashOpacity: id.includes('white') ? Math.sin(progress * Math.PI) * 0.6 : 0,
+      };
+    }
   }
 }
 
@@ -1119,13 +1415,18 @@ export function getTextEffectStyle(
 }
 
 export function getTextAnimationStyle(
-  overlay: Pick<TextOverlay, 'text' | 'startTime' | 'duration' | 'animation'>,
+  overlay: Pick<TextOverlay, 'text' | 'startTime' | 'duration' | 'animation' | 'animationDuration'>,
   currentTime: number
-): { opacity: number; transform: string; displayText: string } {
+): { opacity: number; transform: string; displayText: string; filter?: string; clipPath?: string } {
   const end = overlay.startTime + overlay.duration;
-  const p = clamp(Math.min((currentTime - overlay.startTime) / 0.5, (end - currentTime) / 0.5), 0, 1);
+  const defaultAnimDur = Math.min(0.5, Math.max(0.2, overlay.duration / 3));
+  const animDur = clamp(overlay.animationDuration ?? defaultAnimDur, 0.2, Math.max(0.2, overlay.duration));
+  const inProgress = clamp((currentTime - overlay.startTime) / animDur, 0, 1);
+  const outProgress = clamp((end - currentTime) / animDur, 0, 1);
+  const p = Math.min(inProgress, outProgress);
   const q = 1 - p;
   const fullText = overlay.text || '';
+  const elapsed = Math.max(0, currentTime - overlay.startTime);
 
   switch (overlay.animation) {
     case 'fade':
@@ -1147,6 +1448,101 @@ export function getTextAnimationStyle(
       const count = Math.max(1, Math.ceil(fullText.length * ratio));
       return { opacity: 1, transform: '', displayText: fullText.slice(0, count) };
     }
+    case 'laser_cut':
+      return {
+        opacity: clamp(inProgress * 1.4, 0, 1),
+        transform: `translateX(${((1 - inProgress) * -28).toFixed(1)}px) scale(${(0.92 + 0.08 * inProgress).toFixed(3)})`,
+        clipPath: `inset(0 ${((1 - inProgress) * 100).toFixed(1)}% 0 0)`,
+        displayText: fullText,
+      };
+    case 'golden_dust':
+      return {
+        opacity: inProgress,
+        transform: `scale(${(1.16 - 0.16 * inProgress).toFixed(3)})`,
+        filter: inProgress < 0.95 ? `blur(${((1 - inProgress) * 4).toFixed(1)}px) brightness(${(1 + (1 - inProgress) * 0.6).toFixed(2)})` : undefined,
+        displayText: fullText,
+      };
+    case 'blur_wipe_right':
+      return {
+        opacity: clamp(inProgress * 1.2, 0, 1),
+        transform: `translateX(${((1 - inProgress) * -18).toFixed(1)}px)`,
+        clipPath: `inset(0 ${((1 - inProgress) * 100).toFixed(1)}% 0 0)`,
+        filter: inProgress < 0.95 ? `blur(${((1 - inProgress) * 5).toFixed(1)}px)` : undefined,
+        displayText: fullText,
+      };
+    case 'snow_flutter':
+      return {
+        opacity: inProgress,
+        transform: `translateY(${((1 - inProgress) * -20).toFixed(1)}px) rotate(${((1 - inProgress) * -6).toFixed(1)}deg)`,
+        displayText: fullText,
+      };
+    case 'prairie_fire':
+      return {
+        opacity: clamp(inProgress * 1.3, 0, 1),
+        transform: `scale(${(0.85 + 0.15 * inProgress).toFixed(3)})`,
+        filter: inProgress < 0.9 ? `brightness(${(1 + (1 - inProgress) * 0.8).toFixed(2)}) saturate(1.4)` : undefined,
+        displayText: fullText,
+      };
+    case 'wipe_right':
+      return {
+        opacity: 1,
+        transform: '',
+        clipPath: `inset(0 ${((1 - inProgress) * 100).toFixed(1)}% 0 0)`,
+        displayText: fullText,
+      };
+    case 'snow_light_blur':
+      return {
+        opacity: inProgress,
+        transform: `scale(${(0.9 + 0.1 * inProgress).toFixed(3)})`,
+        filter: inProgress < 0.95 ? `blur(${((1 - inProgress) * 6).toFixed(1)}px)` : undefined,
+        displayText: fullText,
+      };
+    case 'fade_out':
+      return { opacity: outProgress, transform: '', displayText: fullText };
+    case 'zoom_out':
+      return {
+        opacity: outProgress,
+        transform: `scale(${(0.4 + 0.6 * outProgress).toFixed(3)})`,
+        displayText: fullText,
+      };
+    case 'wipe_left':
+      return {
+        opacity: 1,
+        transform: '',
+        clipPath: `inset(0 0 0 ${((1 - outProgress) * 100).toFixed(1)}%)`,
+        displayText: fullText,
+      };
+    case 'blur_out':
+      return {
+        opacity: outProgress,
+        transform: `scale(${(1 + (1 - outProgress) * 0.12).toFixed(3)})`,
+        filter: outProgress < 0.95 ? `blur(${((1 - outProgress) * 6).toFixed(1)}px)` : undefined,
+        displayText: fullText,
+      };
+    case 'pulse_loop':
+      return {
+        opacity: 1,
+        transform: `scale(${(1 + Math.sin(elapsed * 5) * 0.08).toFixed(3)})`,
+        displayText: fullText,
+      };
+    case 'float_loop':
+      return {
+        opacity: 1,
+        transform: `translateY(${(Math.sin(elapsed * 3.5) * 8).toFixed(1)}px)`,
+        displayText: fullText,
+      };
+    case 'flash_glow':
+      return {
+        opacity: Number((0.65 + Math.abs(Math.sin(elapsed * 6)) * 0.35).toFixed(2)),
+        transform: '',
+        displayText: fullText,
+      };
+    case 'shake_loop':
+      return {
+        opacity: 1,
+        transform: `translate(${(Math.sin(elapsed * 22) * 3).toFixed(1)}px, ${(Math.cos(elapsed * 18) * 2).toFixed(1)}px)`,
+        displayText: fullText,
+      };
     case 'none':
     default:
       return { opacity: 1, transform: '', displayText: fullText };

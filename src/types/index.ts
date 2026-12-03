@@ -1,4 +1,5 @@
-import { VideoClip, AudioTrack, TextOverlay, AspectRatioOption } from '../utils/editorLogic';
+import { VideoClip, AudioTrack, TextOverlay, AspectRatioOption, BlendMode } from '../utils/editorLogic';
+import type { BasicShapeLayer } from '../utils/basicShapes';
 
 export interface StickerOverlay {
   id: string;
@@ -24,7 +25,7 @@ export interface OverlayClip {
   scale: number;
   opacity: number;
   rotation: number;
-  blendMode: 'normal' | 'screen' | 'multiply' | 'overlay' | 'lighten';
+  blendMode: BlendMode;
   isPng?: boolean;
 }
 
@@ -44,6 +45,7 @@ export interface VideoProject {
   textOverlays: TextOverlay[];
   stickers: StickerOverlay[];
   overlayClips?: OverlayClip[];
+  shapeLayers?: BasicShapeLayer[];
   thumbnailUrl: string;
 }
 
@@ -53,6 +55,7 @@ export type ActiveToolTab =
   | 'color_grading'
   | 'keyframe'
   | 'effects'
+  | 'advance_effects'
   | 'filters'
   | 'transitions'
   | 'animation'
@@ -62,6 +65,7 @@ export type ActiveToolTab =
   | 'audio'
   | 'speed'
   | 'stickers'
+  | 'blend'
   | 'ratio'
   | 'quality'
   | 'volume'

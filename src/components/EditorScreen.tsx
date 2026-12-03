@@ -36,6 +36,7 @@ import {
   ChevronsDown,
   FolderOpen,
   ChevronLeft,
+  ChevronRight,
   Gauge,
   SquarePlay,
   Mic,
@@ -59,10 +60,17 @@ import {
   TransitionType,
   MaskShape,
   ClipAnimationCategory,
+  BlendMode,
+  TextAnimationId,
   QualityEnhanceSettings,
   DEFAULT_COLOR_ADJUSTMENTS,
   formatTimecode,
   interpolateKeyframe,
+  findClosestKeyframeIndex,
+  toggleClipKeyframeAtTime,
+  upsertClipKeyframeProperty,
+  retimeClipKeyframe,
+  getAdjacentKeyframeTime,
   splitClipAtTime,
   reflowTimelineClips,
   getColorFilterString,
@@ -81,6 +89,7 @@ import {
   pushHistoryState,
   undoHistoryState,
   redoHistoryState,
+  toCssMixBlendMode,
 } from '../utils/editorLogic';
 import {
   SAMPLE_VIDEOS,
@@ -96,8 +105,16 @@ import {
   TEXT_TEMPLATE_PRESETS,
   TEXT_COLOR_SWATCHES,
   TEXT_EFFECT_PRESETS,
+  TEXT_ANIMATION_PRESETS,
+  TEXT_BUBBLE_PRESETS,
+  BLEND_MODE_CATEGORIES,
+  BLEND_MODE_PRESETS,
   CANVAS_BACKGROUND_COLORS,
 } from '../data/sampleMedia';
+import {
+  buildChannelRemapColorMatrixValues,
+  compileEffectsStackToVisuals,
+} from '../utils/colorEffectsStack';
 import {
   playSoundEffect,
   previewAudioEffect,
@@ -108,6 +125,14 @@ import { ExportModal } from './ExportModal';
 import { ColorGradingSidebar } from './ColorGradingSidebar';
 import { TransitionLibraryPanel } from './TransitionLibraryPanel';
 import { GalleryOverlayModal, GalleryMediaItem } from './GalleryOverlayModal';
+import { BasicStudioPanel, BasicShapeSvg } from './BasicStudioPanel';
+import {
+  BASIC_SHAPES_CATALOG,
+  BasicShapeId,
+  BasicShapeLayer,
+  computeShapeMotionOffset,
+  createDefaultBasicShapeLayer,
+} from '../utils/basicShapes';
 import { VideoProject, ActiveToolTab, ExportSettings, OverlayClip } from '../types';
 
 const OverlayVideoElement: React.FC<{ src: string; isPlaying: boolean }> = ({ src, isPlaying }) => {
@@ -244,24 +269,35 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
   ]);
   const [animCategory, setAnimCategory] = useState<ClipAnimationCategory>('in');
   const [animGroup, setAnimGroup] = useState<string>('All');
-  const [textSubTab, setTextSubTab] = useState<'editor' | 'fonts' | 'style' | 'templates'>('editor');
+  const [textSubTab, setTextSubTab] = useState<
+    'fonts' | 'style' | 'effects' | 'animations' | 'bubbles' | 'presets'
+  >('animations');
+  const [textAnimDirection, setTextAnimDirection] = useState<'in' | 'out' | 'loop'>('in');
+  const [isTextSheetExpanded, setIsTextSheetExpanded] = useState<boolean>(false);
+  const [textAnimSearchOpen, setTextAnimSearchOpen] = useState<boolean>(false);
+  const [textAnimSearchQuery, setTextAnimSearchQuery] = useState<string>('');
+  const [blendTarget, setBlendTarget] = useState<'overlay' | 'clip'>('overlay');
+  const [blendCategoryTab, setBlendCategoryTab] = useState<string>('All');
   const [fontSearchQuery, setFontSearchQuery] = useState<string>('');
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(
     () => initialProject.overlayClips?.[0]?.id || null
   );
   const [selectedStickerId, setSelectedStickerId] = useState<string | null>(null);
+  const [selectedShapeId, setSelectedShapeId] = useState<string | null>(
+    () => initialProject.shapeLayers?.[0]?.id || null
+  );
   const [isRecordingVoiceover, setIsRecordingVoiceover] = useState<boolean>(false);
   const [isGalleryPickerOpen, setIsGalleryPickerOpen] = useState<boolean>(false);
   const [galleryDeviceItems, setGalleryDeviceItems] = useState<GalleryMediaItem[]>([]);
   const [overlaySubTab, setOverlaySubTab] = useState<'media' | 'stickers'>('media');
   const [copyrightStatus, setCopyrightStatus] = useState<string | null>(null);
-  const [isAxisGuideOn, setIsAxisGuideOn] = useState<boolean>(true);
+  const [isAxisGuideOn, setIsAxisGuideOn] = useState<boolean>(false);
   const [isFullscreenPreview, setIsFullscreenPreview] = useState<boolean>(false);
   const [isAddClipMenuOpen, setIsAddClipMenuOpen] = useState<boolean>(false);
   const [isCaptionMode, setIsCaptionMode] = useState<boolean>(false);
-  const [toolbarMenu, setToolbarMenu] = useState<'root' | 'edit' | 'audio' | 'text' | 'cap' | 'ovl'>(
-    initialTool === 'edit' ? 'edit' : 'root'
-  );
+  const [toolbarMenu, setToolbarMenu] = useState<
+    'root' | 'edit' | 'audio' | 'text' | 'cap' | 'ovl' | 'fx'
+  >(initialTool === 'edit' ? 'edit' : 'root');
   const [lastSavedAt, setLastSavedAt] = useState<number>(
     () => initialProject.updatedAt || Date.now()
   );
@@ -271,7 +307,6 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
   const timelineRef = useRef<HTMLDivElement>(null);
   const isProgrammaticScrollRef = useRef<boolean>(false);
   const previewStageRef = useRef<HTMLDivElement>(null);
-  const directGalleryInputRef = useRef<HTMLInputElement>(null);
   const pngImportInputRef = useRef<HTMLInputElement>(null);
   const videoImportInputRef = useRef<HTMLInputElement>(null);
   const audioImportInputRef = useRef<HTMLInputElement>(null);
@@ -284,7 +319,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
   } | null>(null);
   const pixelsPerSecondRef = useRef<number>(calculatePixelsPerSecond(1.0));
   const canvasDragRef = useRef<{
-    kind: 'text' | 'overlay' | 'sticker';
+    kind: 'text' | 'overlay' | 'sticker' | 'clipKeyframe' | 'basicShape';
     id: string;
     mode: 'move' | 'transform';
     startPointerX: number;
@@ -297,6 +332,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     startY: number;
     startSize: number;
     startRotation: number;
+    keyframeTime?: number;
   } | null>(null);
   const pillDragRef = useRef<{
     kind: 'text' | 'png';
@@ -306,6 +342,15 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     origStart: number;
     origDur: number;
   } | null>(null);
+  const keyframeDragRef = useRef<{
+    clipId: string;
+    index: number;
+    startClientX: number;
+    origTime: number;
+    moved: boolean;
+  } | null>(null);
+  const currentTimeRef = useRef<number>(currentTime);
+  currentTimeRef.current = currentTime;
   const historyRef = useRef<UndoRedoStack<VideoProject>>(history);
   const latestProjectRef = useRef<VideoProject>(initialProject);
   const hasUnsavedChangesRef = useRef<boolean>(false);
@@ -389,12 +434,79 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         return;
       }
 
+      const kfDrag = keyframeDragRef.current;
+      if (kfDrag) {
+        const curProj = latestProjectRef.current;
+        const targetClip = curProj.clips.find((c) => c.id === kfDrag.clipId);
+        if (!targetClip) return;
+        const dx = e.clientX - kfDrag.startClientX;
+        if (Math.abs(dx) > 2) kfDrag.moved = true;
+        const pps = Math.max(20, pixelsPerSecondRef.current);
+        const dt = dx / pps;
+        const retimed = retimeClipKeyframe(targetClip, kfDrag.index, kfDrag.origTime + dt);
+        if (retimed.newIndex >= 0) {
+          kfDrag.index = retimed.newIndex;
+        }
+        const updated: VideoProject = {
+          ...curProj,
+          clips: curProj.clips.map((c) => (c.id === kfDrag.clipId ? retimed.clip : c)),
+          updatedAt: Date.now(),
+        };
+        const nextStack = pushHistoryState(historyRef.current, updated, 'Retime keyframe', {
+          coalesceKey: `kf-retime:${kfDrag.clipId}`,
+        });
+        historyRef.current = nextStack;
+        latestProjectRef.current = updated;
+        hasUnsavedChangesRef.current = true;
+        setHistory(nextStack);
+        setCurrentTime(retimed.keyframeTime);
+        return;
+      }
+
       const drag = canvasDragRef.current;
       if (!drag) return;
       const curProj = latestProjectRef.current;
       const stageRect = previewStageRef.current?.getBoundingClientRect();
       const maxX = stageRect ? stageRect.width * 0.48 : 180;
       const maxY = stageRect ? stageRect.height * 0.48 : 260;
+
+      if (drag.kind === 'clipKeyframe') {
+        const targetClip = curProj.clips.find((c) => c.id === drag.id);
+        if (!targetClip) return;
+        const kfTime = drag.keyframeTime ?? currentTimeRef.current;
+        let patch: Partial<Keyframe>;
+        if (drag.mode === 'move') {
+          const dx = e.clientX - drag.startPointerX;
+          const dy = e.clientY - drag.startPointerY;
+          patch = {
+            x: Math.round(Math.max(-150, Math.min(150, drag.startX + dx))),
+            y: Math.round(Math.max(-150, Math.min(150, drag.startY + dy))),
+          };
+        } else {
+          const dist = Math.hypot(e.clientX - drag.centerX, e.clientY - drag.centerY);
+          const ratio = dist / Math.max(12, drag.startDist);
+          const nextScale = Number(Math.max(0.4, Math.min(2.5, drag.startSize * ratio)).toFixed(2));
+          const angle = Math.atan2(e.clientY - drag.centerY, e.clientX - drag.centerX);
+          const nextRot = Math.round(
+            Math.max(-180, Math.min(180, drag.startRotation + ((angle - drag.startAngle) * 180) / Math.PI))
+          );
+          patch = { scale: nextScale, rotation: nextRot };
+        }
+        const upserted = upsertClipKeyframeProperty(targetClip, kfTime, patch);
+        const updated: VideoProject = {
+          ...curProj,
+          clips: curProj.clips.map((c) => (c.id === drag.id ? upserted.clip : c)),
+          updatedAt: Date.now(),
+        };
+        const nextStack = pushHistoryState(historyRef.current, updated, 'Keyframe transform', {
+          coalesceKey: `canvas-kf:${drag.mode}:${drag.id}`,
+        });
+        historyRef.current = nextStack;
+        latestProjectRef.current = updated;
+        hasUnsavedChangesRef.current = true;
+        setHistory(nextStack);
+        return;
+      }
 
       if (drag.kind === 'text') {
         let nextTexts = curProj.textOverlays;
@@ -453,6 +565,35 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         latestProjectRef.current = updated;
         hasUnsavedChangesRef.current = true;
         setHistory(nextStack);
+      } else if (drag.kind === 'basicShape') {
+        const shapes = curProj.shapeLayers || [];
+        let nextShapes = shapes;
+        if (drag.mode === 'move') {
+          const dx = e.clientX - drag.startPointerX;
+          const dy = e.clientY - drag.startPointerY;
+          const nextX = Math.round(Math.max(-maxX, Math.min(maxX, drag.startX + dx)));
+          const nextY = Math.round(Math.max(-maxY, Math.min(maxY, drag.startY + dy)));
+          nextShapes = shapes.map((sh) =>
+            sh.id === drag.id ? { ...sh, x: nextX, y: nextY } : sh
+          );
+        } else {
+          const dist = Math.hypot(e.clientX - drag.centerX, e.clientY - drag.centerY);
+          const ratio = dist / Math.max(12, drag.startDist);
+          const nextScale = Number(Math.max(0.25, Math.min(3.0, drag.startSize * ratio)).toFixed(2));
+          const angle = Math.atan2(e.clientY - drag.centerY, e.clientX - drag.centerX);
+          const nextRot = Math.round(drag.startRotation + ((angle - drag.startAngle) * 180) / Math.PI);
+          nextShapes = shapes.map((sh) =>
+            sh.id === drag.id ? { ...sh, scale: nextScale, rotation: nextRot } : sh
+          );
+        }
+        const updated: VideoProject = { ...curProj, shapeLayers: nextShapes, updatedAt: Date.now() };
+        const nextStack = pushHistoryState(historyRef.current, updated, 'Move/Transform shape', {
+          coalesceKey: `canvas-shape:${drag.mode}:${drag.id}`,
+        });
+        historyRef.current = nextStack;
+        latestProjectRef.current = updated;
+        hasUnsavedChangesRef.current = true;
+        setHistory(nextStack);
       } else {
         const overlays = curProj.overlayClips || [];
         let nextOverlays = overlays;
@@ -488,6 +629,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     const handlePointerUp = () => {
       canvasDragRef.current = null;
       pillDragRef.current = null;
+      keyframeDragRef.current = null;
     };
 
     window.addEventListener('pointermove', handlePointerMove);
@@ -919,64 +1061,75 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     showNotice('Color grade applied to all clips');
   };
 
-  // Keyframe handlers
-  const handleAddKeyframe = () => {
-    if (!currentSelectedClip) return;
-    const existingIndex = currentSelectedClip.keyframes.findIndex(
-      (k) => Math.abs(k.time - currentTime) < 0.2
-    );
-
-    let updatedKeyframes: Keyframe[];
-    let isRemoving = false;
-    if (existingIndex >= 0) {
-      isRemoving = true;
-      updatedKeyframes = currentSelectedClip.keyframes.filter((_, i) => i !== existingIndex);
-      playSoundEffect('sfx_pop');
-      showNotice('Keyframe removed');
-    } else {
-      const currentValues = interpolateKeyframe(currentSelectedClip.keyframes, currentTime);
-      const newKf: Keyframe = {
-        ...currentValues,
-        time: Number(currentTime.toFixed(2)),
-        easing: 'ease_in_out',
-      };
-      updatedKeyframes = [...currentSelectedClip.keyframes, newKf].sort((a, b) => a.time - b.time);
-      playSoundEffect('sfx_bell');
-      showNotice(`Keyframe added at ${currentTime.toFixed(1)}s`);
+  // Keyframe handlers (timeline-synced & transform-ready)
+  const handleAddKeyframe = (openInspector: boolean = false) => {
+    const targetClip = activeClipAtPlayhead || currentSelectedClip;
+    if (!targetClip) return;
+    if (targetClip.id !== selectedClipId) {
+      setSelectedClipId(targetClip.id);
     }
 
+    const result = toggleClipKeyframeAtTime(targetClip, currentTime);
     const updatedClips = project.clips.map((c) =>
-      c.id === currentSelectedClip.id ? { ...c, keyframes: updatedKeyframes } : c
+      c.id === targetClip.id ? result.clip : c
     );
     commitProjectChange(
       { ...project, clips: updatedClips, updatedAt: Date.now() },
-      isRemoving ? 'Remove keyframe' : 'Add keyframe'
+      result.added ? 'Add keyframe' : 'Remove keyframe'
     );
+
+    if (result.added) {
+      setCurrentTime(result.keyframeTime);
+      if (openInspector) setActiveTab('keyframe');
+      playSoundEffect('sfx_bell');
+      showNotice(`Keyframe added at ${result.keyframeTime.toFixed(1)}s`);
+    } else {
+      playSoundEffect('sfx_pop');
+      showNotice('Keyframe removed');
+    }
   };
 
   const handleUpdateKeyframeProperty = (patch: Partial<Keyframe>, isDiscrete: boolean = false) => {
-    if (!currentSelectedClip) return;
-    let updatedKfs = [...currentSelectedClip.keyframes];
-    const idx = updatedKfs.findIndex((k) => Math.abs(k.time - currentTime) < 0.25);
+    const targetClip = activeClipAtPlayhead || currentSelectedClip;
+    if (!targetClip) return;
+    if (targetClip.id !== selectedClipId) {
+      setSelectedClipId(targetClip.id);
+    }
 
-    if (idx >= 0) {
-      updatedKfs[idx] = { ...updatedKfs[idx], ...patch };
-    } else {
-      const base = interpolateKeyframe(updatedKfs, currentTime);
-      updatedKfs.push({ ...base, time: Number(currentTime.toFixed(2)), ...patch });
-      updatedKfs.sort((a, b) => a.time - b.time);
+    const upserted = upsertClipKeyframeProperty(targetClip, currentTime, patch);
+    if (Math.abs(upserted.keyframeTime - currentTime) > 0.2) {
+      setCurrentTime(upserted.keyframeTime);
     }
 
     const updatedClips = project.clips.map((c) =>
-      c.id === currentSelectedClip.id ? { ...c, keyframes: updatedKfs } : c
+      c.id === targetClip.id ? upserted.clip : c
     );
     const updated = { ...project, clips: updatedClips, updatedAt: Date.now() };
     const patchKeys = Object.keys(patch).sort().join(',');
     commitProjectChange(
       updated,
       'Edit keyframe',
-      isDiscrete ? undefined : { coalesceKey: `keyframe:${patchKeys}:${currentSelectedClip.id}` }
+      isDiscrete ? undefined : { coalesceKey: `keyframe:${patchKeys}:${targetClip.id}` }
     );
+  };
+
+  const handleJumpToKeyframe = (direction: 'prev' | 'next') => {
+    const targetClip = activeClipAtPlayhead || currentSelectedClip;
+    if (!targetClip) return;
+    const nextTime = getAdjacentKeyframeTime(targetClip.keyframes, currentTime, direction);
+    if (nextTime !== null) {
+      setSelectedClipId(targetClip.id);
+      setCurrentTime(nextTime);
+      playSoundEffect('sfx_pop');
+    }
+  };
+
+  const handleResetKeyframeAtPlayhead = () => {
+    handleUpdateKeyframeProperty(
+      { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+      true
+    );
+    showNotice('Keyframe transform reset');
   };
 
   // Effect handler (selecting an effect applies it and reveals Adjust; tapping active opens Adjust)
@@ -1326,6 +1479,101 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     setSelectedStickerId(remaining[remaining.length - 1]?.id || null);
     playSoundEffect('sfx_whoosh');
     showNotice('Sticker removed');
+  };
+
+  const handlePickBasicShape = (shapeId: BasicShapeId, forceNew = false) => {
+    const existingShapes = project.shapeLayers || [];
+    const currentShape = selectedShapeId
+      ? existingShapes.find((s) => s.id === selectedShapeId)
+      : null;
+
+    if (currentShape && !forceNew) {
+      const def = BASIC_SHAPES_CATALOG.find((s) => s.id === shapeId);
+      const nextShapes = existingShapes.map((s, idx) =>
+        s.id === currentShape.id
+          ? { ...s, shapeId, name: `${def?.name || 'Shape'} ${idx + 1}` }
+          : s
+      );
+      commitProjectChange(
+        { ...project, shapeLayers: nextShapes, updatedAt: Date.now() },
+        `Switch shape to ${def?.name || shapeId}`
+      );
+      playSoundEffect('sfx_pop');
+      return;
+    }
+
+    const startAt = Number(currentTime.toFixed(2));
+    const dur = Math.max(2.0, Math.min(totalDuration - startAt || 4.5, 4.5));
+    const created = createDefaultBasicShapeLayer(shapeId, startAt, dur, existingShapes.length + 1);
+    commitProjectChange(
+      {
+        ...project,
+        shapeLayers: [...existingShapes, created],
+        updatedAt: Date.now(),
+      },
+      `Add ${created.name}`
+    );
+    setSelectedShapeId(created.id);
+    setSelectedTextId(null);
+    setSelectedOverlayId(null);
+    setSelectedStickerId(null);
+    playSoundEffect('sfx_pop');
+  };
+
+  const handleUpdateBasicShape = (
+    id: string,
+    patch: Partial<BasicShapeLayer>,
+    coalesceKey?: string
+  ) => {
+    const nextShapes = (project.shapeLayers || []).map((sh) =>
+      sh.id === id ? { ...sh, ...patch } : sh
+    );
+    commitProjectChange(
+      { ...project, shapeLayers: nextShapes, updatedAt: Date.now() },
+      'Update basic shape',
+      coalesceKey ? { coalesceKey } : undefined
+    );
+  };
+
+  const handleDeleteBasicShape = (id: string) => {
+    const remaining = (project.shapeLayers || []).filter((s) => s.id !== id);
+    commitProjectChange(
+      { ...project, shapeLayers: remaining, updatedAt: Date.now() },
+      'Delete basic shape'
+    );
+    setSelectedShapeId(remaining[remaining.length - 1]?.id || null);
+    playSoundEffect('sfx_whoosh');
+    showNotice('Shape removed');
+  };
+
+  const handleUpdateClipBasicTransform = (patch: {
+    x?: number;
+    y?: number;
+    scale?: number;
+    rotation?: number;
+    opacity?: number;
+  }) => {
+    if (!currentSelectedClip) return;
+    const base = currentSelectedClip.transform || { x: 0, y: 0, scale: 1, rotation: 0 };
+    const updatedClips = project.clips.map((c) =>
+      c.id === currentSelectedClip.id
+        ? {
+            ...c,
+            transform: {
+              x: patch.x ?? base.x,
+              y: patch.y ?? base.y,
+              scale: patch.scale ?? base.scale,
+              rotation: patch.rotation ?? base.rotation,
+            },
+            opacity: patch.opacity ?? c.opacity,
+          }
+        : c
+    );
+    commitProjectChange(
+      { ...project, clips: updatedClips, updatedAt: Date.now() },
+      'Update clip basic transform',
+      { coalesceKey: `clipBasic:${currentSelectedClip.id}` }
+    );
   };
 
   const addOverlayFromMediaItem = (item: GalleryMediaItem) => {
@@ -1678,16 +1926,42 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
   const effectRangeVal = (displayClip?.effectRange ?? 50) / 100;
   const vignetteStrength = isGradeBypassed ? 0 : displayClip?.colorAdjustments?.vignette ?? 0;
 
-  const isKeyframeAtCurrent = currentSelectedClip?.keyframes.some(
-    (k) => Math.abs(k.time - currentTime) < 0.25
-  );
+  const activeKeyframeClip = activeClipAtPlayhead || currentSelectedClip;
+  const activeKeyframeIndex = activeKeyframeClip
+    ? findClosestKeyframeIndex(activeKeyframeClip.keyframes, currentTime)
+    : -1;
+  const isKeyframeAtCurrent = activeKeyframeIndex >= 0;
+  const prevKeyframeTime = activeKeyframeClip
+    ? getAdjacentKeyframeTime(activeKeyframeClip.keyframes, currentTime, 'prev')
+    : null;
+  const nextKeyframeTime = activeKeyframeClip
+    ? getAdjacentKeyframeTime(activeKeyframeClip.keyframes, currentTime, 'next')
+    : null;
+
+  const customLutCss =
+    displayClip?.colorAdjustments?.lut && displayClip.colorAdjustments.lut !== 'none'
+      ? CAPCUT_FILTER_PRESETS.find((f) => f.id === displayClip.colorAdjustments.lut)?.previewFilter
+      : undefined;
+
+  const clipStackVisuals =
+    !displayClip || isGradeBypassed
+      ? { cssFilter: 'none', hasCopyBackground: false, sharpenStrength: 0, channelRemap: null, gradientOverlays: [] }
+      : compileEffectsStackToVisuals(displayClip.colorAdjustments?.effectsStack || []);
 
   let previewFilter =
     !displayClip || isGradeBypassed
       ? 'none'
-      : getColorFilterString(displayClip.colorAdjustments, displayClip.qualityEnhance);
+      : getColorFilterString(
+          displayClip.colorAdjustments,
+          displayClip.qualityEnhance,
+          customLutCss
+        );
 
-  // Visual effect CSS filters for Blur / Glow / Shake / Retro / Light / Lens / AI styles
+  if (clipStackVisuals.cssFilter !== 'none') {
+    previewFilter = `${previewFilter === 'none' ? '' : previewFilter} ${clipStackVisuals.cssFilter}`.trim();
+  }
+
+  // Visual effect CSS filters for Blur / Glow / Shake / Retro / Light / Lens / AI styles (+100 new effects fallback)
   if (activeEffects) {
     const pxBlur = Math.max(1, Math.round(effectOpacity * (4 + effectRangeVal * 6)));
     if (activeEffects === 'blur_soft' || activeEffects === 'dynamic_blur') {
@@ -1722,7 +1996,16 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       previewFilter = `${previewFilter === 'none' ? '' : previewFilter} sepia(${Math.round(25 + effectOpacity * 25)}%) contrast(${(1.08 + effectRangeVal * 0.2).toFixed(2)})`.trim();
     } else if (activeEffects === 'halo_flare' || activeEffects === 'rainbow_prism') {
       previewFilter = `${previewFilter === 'none' ? '' : previewFilter} brightness(${(1.12 + effectOpacity * 0.14).toFixed(2)}) saturate(1.32)`.trim();
+    } else {
+      const fxDef = CAPCUT_EFFECT_PRESETS.find((p) => p.id === activeEffects);
+      if (fxDef && fxDef.previewFilter && fxDef.previewFilter !== 'none') {
+        previewFilter = `${previewFilter === 'none' ? '' : previewFilter} ${fxDef.previewFilter}`.trim();
+      }
     }
+  }
+
+  if (clipStackVisuals.channelRemap || clipStackVisuals.sharpenStrength > 0) {
+    previewFilter = `${previewFilter === 'none' ? '' : previewFilter} url(#zoro-clip-svg-fx)`.trim();
   }
 
   const isShakeEffect = Boolean(
@@ -1757,7 +2040,17 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
   const fadeStrength = isGradeBypassed ? 0 : displayClip?.colorAdjustments?.fade ?? 0;
 
   const isMediaPickerSheet =
-    activeTab === 'effects' || activeTab === 'filters' || activeTab === 'transitions';
+    activeTab === 'effects' ||
+    activeTab === 'advance_effects' ||
+    activeTab === 'filters' ||
+    activeTab === 'transitions';
+  const isTextSheet = activeTab === 'text';
+  const isBlendSheet = activeTab === 'blend';
+  const isBasicSheet = activeTab === 'transform';
+  const isEffectsToolActive = activeTab === 'effects';
+  const isAdvanceEffectsToolActive = activeTab === 'advance_effects';
+  const isEffectsNavActive =
+    toolbarMenu === 'fx' || isEffectsToolActive || isAdvanceEffectsToolActive;
 
   const toolbarItems: { id: string; tab: ActiveToolTab; label: string; icon: React.ReactNode }[] = [
     { id: 'edit', tab: 'edit', label: 'Edit', icon: <Scissors size={18} strokeWidth={1.8} /> },
@@ -1842,7 +2135,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               }}
               style={{ backgroundColor: project.canvasBgColor || '#000000' }}
               className={`relative overflow-hidden shadow-2xl flex items-center justify-center transition-all ${
-                activeTab === 'edit' || toolbarMenu === 'edit' ? 'ring-2 ring-[#2ee5c8]' : ''
+                activeTab === 'edit' || toolbarMenu === 'edit' ? 'ring-2 ring-purple-500' : ''
               } ${
                 isFullscreenPreview
                   ? '!fixed !inset-3 !z-50 !w-auto !h-auto !max-h-none !max-w-none'
@@ -1861,6 +2154,50 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   : 'h-[88%] max-h-[340px] aspect-square'
               }`}
             >
+              {/* SVG Filter Definitions for Channel Remap (RGB) & Sharpen */}
+              <svg width="0" height="0" className="absolute pointer-events-none" aria-hidden="true">
+                <defs>
+                  {(clipStackVisuals.channelRemap || clipStackVisuals.sharpenStrength > 0) && (
+                    <filter id="zoro-clip-svg-fx">
+                      {clipStackVisuals.sharpenStrength > 0 && (
+                        <feConvolveMatrix
+                          order="3"
+                          preserveAlpha="true"
+                          kernelMatrix={`0 -${(clipStackVisuals.sharpenStrength / 100) * 0.6} 0 -${(clipStackVisuals.sharpenStrength / 100) * 0.6} ${(1 + (clipStackVisuals.sharpenStrength / 100) * 2.4).toFixed(2)} -${(clipStackVisuals.sharpenStrength / 100) * 0.6} 0 -${(clipStackVisuals.sharpenStrength / 100) * 0.6} 0`}
+                        />
+                      )}
+                      {clipStackVisuals.channelRemap && (
+                        <feColorMatrix
+                          type="matrix"
+                          values={buildChannelRemapColorMatrixValues(clipStackVisuals.channelRemap)}
+                        />
+                      )}
+                    </filter>
+                  )}
+                  {(project.shapeLayers || []).map((sh) => {
+                    const vis = compileEffectsStackToVisuals(sh.effectsStack || []);
+                    if (!vis.channelRemap && vis.sharpenStrength <= 0) return null;
+                    return (
+                      <filter key={`fx-${sh.id}`} id={`zoro-shape-svg-fx-${sh.id}`}>
+                        {vis.sharpenStrength > 0 && (
+                          <feConvolveMatrix
+                            order="3"
+                            preserveAlpha="true"
+                            kernelMatrix={`0 -${(vis.sharpenStrength / 100) * 0.6} 0 -${(vis.sharpenStrength / 100) * 0.6} ${(1 + (vis.sharpenStrength / 100) * 2.4).toFixed(2)} -${(vis.sharpenStrength / 100) * 0.6} 0 -${(vis.sharpenStrength / 100) * 0.6} 0`}
+                          />
+                        )}
+                        {vis.channelRemap && (
+                          <feColorMatrix
+                            type="matrix"
+                            values={buildChannelRemapColorMatrixValues(vis.channelRemap)}
+                          />
+                        )}
+                      </filter>
+                    );
+                  })}
+                </defs>
+              </svg>
+
               {isFullscreenPreview && (
                 <button
                   type="button"
@@ -1873,7 +2210,32 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               )}
               {displayClip ? (
                 <div
+                  data-testid="preview-clip-transform-layer"
+                  onPointerDown={(e) => {
+                    if (activeTab !== 'keyframe') return;
+                    if ((e.target as HTMLElement).closest('.canvas-item')) return;
+                    e.stopPropagation();
+                    const stageRect = previewStageRef.current?.getBoundingClientRect();
+                    canvasDragRef.current = {
+                      kind: 'clipKeyframe',
+                      id: displayClip.id,
+                      mode: 'move',
+                      startPointerX: e.clientX,
+                      startPointerY: e.clientY,
+                      centerX: stageRect ? stageRect.left + stageRect.width / 2 : e.clientX,
+                      centerY: stageRect ? stageRect.top + stageRect.height / 2 : e.clientY,
+                      startDist: 1,
+                      startAngle: 0,
+                      startX: clipKeyframeTransform.x,
+                      startY: clipKeyframeTransform.y,
+                      startSize: clipKeyframeTransform.scale,
+                      startRotation: clipKeyframeTransform.rotation,
+                      keyframeTime: currentTime,
+                    };
+                  }}
                   className={`w-full h-full relative overflow-hidden flex items-center justify-center ${
+                    activeTab === 'keyframe' ? 'cursor-move touch-none' : ''
+                  } ${
                     activeEffects === 'glitch' || activeEffects === 'shaky_glitch' || activeEffects === 'glitch_flash' || activeEffects === 'vhs_glitch' ? 'animate-glitch' : ''
                   } ${isShakeEffect ? 'animate-shake' : ''} ${
                     activeEffects === 'strobe' || activeEffects === 'flicker_shake' || activeEffects === 'glitch_flash' || activeEffects === 'super_8' ? 'animate-strobe' : ''
@@ -1892,7 +2254,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                       clipAnimStyle.opacity *
                       ((displayClip.opacity ?? 100) / 100),
                     filter: previewFilter,
-                    mixBlendMode: displayClip.blendMode || 'normal',
+                    mixBlendMode: toCssMixBlendMode(displayClip.blendMode),
                     animationDuration: activeEffects ? `${Math.max(0.1, effectSpeedVal).toFixed(2)}s` : undefined,
                     ...clipMaskStyle,
                   }}
@@ -1997,6 +2359,18 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                       style={{ opacity: effectOpacity * 0.8 }}
                     />
                   )}
+                  {/* Alight Coloring Gradient Overlay Layers */}
+                  {clipStackVisuals.gradientOverlays.map((ov) => (
+                    <div
+                      key={ov.id}
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        background: ov.background,
+                        opacity: ov.opacity,
+                        mixBlendMode: toCssMixBlendMode(ov.blendMode),
+                      }}
+                    />
+                  ))}
                 </div>
               ) : (
                 <div className="text-center text-slate-500 text-xs">
@@ -2040,9 +2414,49 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   className="absolute inset-0 pointer-events-none z-10"
                   style={{
                     background:
-                      'linear-gradient(rgba(0,255,255,0.45), rgba(0,255,255,0.45)) center / 1px 100% no-repeat, linear-gradient(rgba(0,255,255,0.45), rgba(0,255,255,0.45)) center / 100% 1px no-repeat',
+                      'linear-gradient(rgba(168,85,247,0.55), rgba(168,85,247,0.55)) center / 1px 100% no-repeat, linear-gradient(rgba(168,85,247,0.55), rgba(168,85,247,0.55)) center / 100% 1px no-repeat',
                   }}
                 />
+              )}
+
+              {/* Keyframe On-Canvas Scale & Rotate Handle when Keyframe mode is active */}
+              {activeTab === 'keyframe' && displayClip && (
+                <div className="absolute inset-2 border border-dashed border-purple-400/80 rounded-lg pointer-events-none z-20">
+                  <div className="absolute top-1.5 left-1.5 bg-black/75 border border-purple-500/40 text-purple-200 text-[9.5px] font-medium px-2 py-0.5 rounded-md tabular-nums">
+                    ◆ {clipKeyframeTransform.x}px, {clipKeyframeTransform.y}px · {clipKeyframeTransform.scale.toFixed(2)}x · {Math.round(clipKeyframeTransform.rotation)}°
+                  </div>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Drag to scale and rotate clip keyframe"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      const stageRect = previewStageRef.current?.getBoundingClientRect();
+                      const cx = stageRect ? stageRect.left + stageRect.width / 2 : e.clientX;
+                      const cy = stageRect ? stageRect.top + stageRect.height / 2 : e.clientY;
+                      canvasDragRef.current = {
+                        kind: 'clipKeyframe',
+                        id: displayClip.id,
+                        mode: 'transform',
+                        startPointerX: e.clientX,
+                        startPointerY: e.clientY,
+                        centerX: cx,
+                        centerY: cy,
+                        startDist: Math.max(12, Math.hypot(e.clientX - cx, e.clientY - cy)),
+                        startAngle: Math.atan2(e.clientY - cy, e.clientX - cx),
+                        startX: clipKeyframeTransform.x,
+                        startY: clipKeyframeTransform.y,
+                        startSize: clipKeyframeTransform.scale,
+                        startRotation: clipKeyframeTransform.rotation,
+                        keyframeTime: currentTime,
+                      };
+                    }}
+                    className="canvas-item pointer-events-auto absolute -right-1.5 -bottom-1.5 w-6 h-6 rounded-full bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] border border-white text-white text-[11px] font-bold flex items-center justify-center shadow-lg cursor-nwse-resize touch-none"
+                    title="Drag to scale & rotate keyframe"
+                  >
+                    ↻
+                  </div>
+                </div>
               )}
 
               {/* Text Overlays (CapCut-style draggable, rotatable, scalable with dashed box + handles) */}
@@ -2055,7 +2469,13 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 const rawAnim = getTextAnimationStyle(t, currentTime);
                 const textAnim =
                   !isPlaying && currentTime - t.startTime < 0.04
-                    ? { opacity: 1, transform: '', displayText: t.text }
+                    ? {
+                        opacity: 1,
+                        transform: '',
+                        displayText: t.text,
+                        filter: undefined,
+                        clipPath: undefined,
+                      }
                     : rawAnim;
                 const strokeCss =
                   t.strokeColor && (t.strokeWidth ?? 1) > 0
@@ -2138,6 +2558,8 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         paintOrder: 'stroke fill',
                         textShadow: textShadowCss,
                         opacity: (t.opacity ?? 1) * textAnim.opacity,
+                        filter: textAnim.filter,
+                        clipPath: textAnim.clipPath,
                       }}
                     >
                       {textAnim.displayText}
@@ -2233,7 +2655,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                       left: `calc(50% + ${ov.x}px)`,
                       transform: `translate(-50%, -50%) scale(${ov.scale}) rotate(${ov.rotation}deg)`,
                       opacity: ov.opacity / 100,
-                      mixBlendMode: ov.blendMode,
+                      mixBlendMode: toCssMixBlendMode(ov.blendMode),
                       outline: isSelected ? '2px dashed #ffffff' : undefined,
                       outlineOffset: isSelected ? '2px' : undefined,
                       zIndex: 14,
@@ -2387,6 +2809,135 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 );
               })}
 
+              {/* Basic Motion Shape Layers (15-Shape Vector Studio Layers with Live Angle/Frequency/Magnitude Motion) */}
+              {(project.shapeLayers || []).map((sh) => {
+                const isVisible =
+                  currentTime >= sh.startTime && currentTime <= sh.startTime + sh.duration;
+                if (!isVisible) return null;
+                const isShapeSelected = selectedShapeId === sh.id;
+                const { dx, dy } = computeShapeMotionOffset(sh, currentTime);
+                const shVisuals = compileEffectsStackToVisuals(sh.effectsStack || []);
+                const shShadow = sh.shadow?.enabled
+                  ? `drop-shadow(${sh.shadow.x}px ${sh.shadow.y}px ${sh.shadow.blur}px ${sh.shadow.color})`
+                  : '';
+                const shFilter = [
+                  shVisuals.cssFilter !== 'none' ? shVisuals.cssFilter : '',
+                  shVisuals.channelRemap || shVisuals.sharpenStrength > 0
+                    ? `url(#zoro-shape-svg-fx-${sh.id})`
+                    : '',
+                  shShadow,
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                return (
+                  <div
+                    key={sh.id}
+                    data-testid={`preview-shape-${sh.id}`}
+                    onPointerDown={(e) => {
+                      if ((e.target as HTMLElement).closest('.canvas-handle')) return;
+                      e.stopPropagation();
+                      setSelectedShapeId(sh.id);
+                      setSelectedTextId(null);
+                      setSelectedOverlayId(null);
+                      setSelectedStickerId(null);
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      canvasDragRef.current = {
+                        kind: 'basicShape',
+                        id: sh.id,
+                        mode: 'move',
+                        startPointerX: e.clientX,
+                        startPointerY: e.clientY,
+                        centerX: rect.left + rect.width / 2,
+                        centerY: rect.top + rect.height / 2,
+                        startDist: 1,
+                        startAngle: 0,
+                        startX: sh.x,
+                        startY: sh.y,
+                        startSize: sh.scale,
+                        startRotation: sh.rotation,
+                      };
+                    }}
+                    className="canvas-item absolute cursor-move touch-none select-none flex items-center justify-center rounded"
+                    style={{
+                      width: '88px',
+                      height: '88px',
+                      top: `calc(50% + ${sh.y + dy}px)`,
+                      left: `calc(50% + ${sh.x + dx}px)`,
+                      transform: `translate(-50%, -50%) perspective(700px) translateZ(${sh.z}px) scale(${sh.scale}) rotate(${sh.rotation}deg) skew(${sh.skewX}deg, ${sh.skewY}deg)`,
+                      opacity: sh.opacity / 100,
+                      mixBlendMode: toCssMixBlendMode(sh.blendMode),
+                      filter: shFilter || undefined,
+                      outline: isShapeSelected ? '2px dashed #a855f7' : undefined,
+                      outlineOffset: isShapeSelected ? '2px' : undefined,
+                      zIndex: 17,
+                    }}
+                  >
+                    <BasicShapeSvg
+                      shapeId={sh.shapeId}
+                      color={sh.color}
+                      fillType={sh.fillType}
+                      gradient={sh.gradient}
+                      border={sh.border}
+                      showVertices={isShapeSelected}
+                      className="w-full h-full pointer-events-none"
+                    />
+                    {shVisuals.gradientOverlays.map((ov) => (
+                      <div
+                        key={ov.id}
+                        className="absolute inset-0 rounded pointer-events-none"
+                        style={{
+                          background: ov.background,
+                          opacity: ov.opacity,
+                          mixBlendMode: toCssMixBlendMode(ov.blendMode),
+                        }}
+                      />
+                    ))}
+                    {isShapeSelected && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label="Delete shape layer"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            handleDeleteBasicShape(sh.id);
+                          }}
+                          className="canvas-handle absolute -left-2.5 -top-2.5 w-5 h-5 rounded-full bg-white text-black text-[10px] font-bold flex items-center justify-center shadow-md cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                        <div
+                          aria-label="Scale and rotate shape layer"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            const parentRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                            const cx = parentRect ? parentRect.left + parentRect.width / 2 : e.clientX;
+                            const cy = parentRect ? parentRect.top + parentRect.height / 2 : e.clientY;
+                            canvasDragRef.current = {
+                              kind: 'basicShape',
+                              id: sh.id,
+                              mode: 'transform',
+                              startPointerX: e.clientX,
+                              startPointerY: e.clientY,
+                              centerX: cx,
+                              centerY: cy,
+                              startDist: Math.hypot(e.clientX - cx, e.clientY - cy) || 1,
+                              startAngle: Math.atan2(e.clientY - cy, e.clientX - cx),
+                              startX: sh.x,
+                              startY: sh.y,
+                              startSize: sh.scale,
+                              startRotation: sh.rotation,
+                            };
+                          }}
+                          className="canvas-handle absolute -right-2.5 -bottom-2.5 w-5 h-5 rounded-full bg-white text-black text-[10px] font-bold flex items-center justify-center shadow-md cursor-nwse-resize"
+                        >
+                          ↻
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
               {isGradeBypassed && (
                 <div className="absolute top-2 left-2 bg-amber-400 text-black text-[10px] font-bold px-2 py-0.5 rounded">
                   Original (Bypassed)
@@ -2467,15 +3018,15 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               </button>
 
               <div className="flex items-center gap-1">
-                {(activeTab === 'edit' || toolbarMenu === 'edit') && currentSelectedClip && (
+                {activeKeyframeClip && (
                   <button
                     type="button"
-                    onClick={handleAddKeyframe}
+                    onClick={() => handleAddKeyframe(true)}
                     aria-label={isKeyframeAtCurrent ? 'Remove keyframe' : 'Add keyframe'}
                     title={isKeyframeAtCurrent ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}
                     className={`w-7 h-8 rounded-lg flex items-center justify-center relative transition cursor-pointer ${
                       isKeyframeAtCurrent
-                        ? 'text-[#2ee5c8] bg-[#1e2026]'
+                        ? 'text-purple-300 bg-purple-950/60 border border-purple-500/50'
                         : 'text-zinc-200 hover:text-white hover:bg-[#1a1b1f]'
                     }`}
                   >
@@ -2543,22 +3094,36 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           </div>
 
           {/* 3. CONTEXTUAL CAPCUT TOOL INSPECTOR DRAWER (#pn #1b1b1b) */}
-          {activeTab !== 'none' && activeTab !== 'edit' && (
+          {activeTab !== 'none' && activeTab !== 'edit' && !isBlendSheet && (
             <div
-              data-testid={isMediaPickerSheet ? 'capcut-media-sheet' : 'tool-inspector-drawer'}
+              data-testid={
+                isMediaPickerSheet
+                  ? 'capcut-media-sheet'
+                  : isTextSheet
+                  ? 'capcut-text-sheet'
+                  : isBasicSheet
+                  ? 'basic-studio-sheet'
+                  : 'tool-inspector-drawer'
+              }
               className={
                 isMediaPickerSheet
                   ? 'bg-[#1b1b1b] rounded-t-2xl border-t border-[#26262a] p-3 h-[345px] sm:h-[360px] flex flex-col overflow-hidden shrink-0'
+                  : isTextSheet
+                  ? `bg-[#16171a] rounded-t-2xl border-t border-[#26272e] flex flex-col overflow-hidden shrink-0 transition-all ${
+                      isTextSheetExpanded ? 'h-[390px]' : 'h-[330px] sm:h-[345px]'
+                    }`
+                  : isBasicSheet
+                  ? 'bg-[#181920] rounded-t-2xl border-t border-[#2a2d3c] h-[475px] sm:h-[490px] flex flex-col overflow-hidden shrink-0'
+                  : activeTab === 'keyframe'
+                  ? 'bg-[#1b1b1b] rounded-t-2xl border-t border-[#2c2c2c] px-3 pb-2.5 pt-0 max-h-60 overflow-y-auto custom-scrollbar shrink-0'
                   : 'bg-[#1b1b1b] rounded-t-2xl border-t border-[#2c2c2c] px-3 pb-3 pt-0 max-h-56 overflow-y-auto custom-scrollbar shrink-0'
               }
             >
-              {activeTab !== 'mask' && !isMediaPickerSheet && (
+              {activeTab !== 'mask' && !isMediaPickerSheet && !isTextSheet && !isBasicSheet && (
                 <div className="sticky top-0 z-20 -mx-3 px-3 pt-2.5 pb-2 bg-[#1b1b1b] flex items-center justify-between border-b border-[#252933] mb-2">
                   <span className="text-xs font-bold text-white flex items-center gap-1.5">
                     {activeTab === 'keyframe' && 'Keyframe Animation & Easing'}
                     {activeTab === 'animation' && 'Clip Animations (In · Out · Combo)'}
-                    {activeTab === 'transform' && 'Basic Transform (Position · Zoom · Rotate)'}
-                    {activeTab === 'text' && (isCaptionMode ? 'Captions & Subtitles' : 'Text, Templates & Captions')}
                     {activeTab === 'audio' && 'Audio, Brand Music & Copyright'}
                     {activeTab === 'speed' && 'Speed & Velocity Curves'}
                     {activeTab === 'stickers' && 'Overlay'}
@@ -2578,19 +3143,38 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               )}
 
               {/* KEYFRAME PANEL */}
-              {activeTab === 'keyframe' && currentSelectedClip && (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-slate-300 font-mono-tabular">
-                        {currentSelectedClip.keyframes.length} keyframes
+              {activeTab === 'keyframe' && activeKeyframeClip && (
+                <div data-testid="keyframe-inspector-panel" className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToKeyframe('prev')}
+                        disabled={prevKeyframeTime === null}
+                        aria-label="Jump to previous keyframe"
+                        className="w-6 h-6 rounded-md bg-[#121318] border border-[#2a2f3d] text-zinc-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronLeft size={13} />
+                      </button>
+                      <span className="text-[11px] text-slate-300 font-mono-tabular px-1">
+                        {activeKeyframeClip.keyframes.length} kf
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToKeyframe('next')}
+                        disabled={nextKeyframeTime === null}
+                        aria-label="Jump to next keyframe"
+                        className="w-6 h-6 rounded-md bg-[#121318] border border-[#2a2f3d] text-zinc-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronRight size={13} />
+                      </button>
+
                       <select
                         aria-label="Keyframe easing curve"
                         value={
-                          currentSelectedClip.keyframes.find(
-                            (k) => Math.abs(k.time - currentTime) < 0.25
-                          )?.easing || 'ease_in_out'
+                          (activeKeyframeIndex >= 0
+                            ? activeKeyframeClip.keyframes[activeKeyframeIndex]?.easing
+                            : undefined) || 'ease_in_out'
                         }
                         onChange={(e) =>
                           handleUpdateKeyframeProperty({ easing: e.target.value as EasingType }, true)
@@ -2604,21 +3188,56 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                       </select>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={handleAddKeyframe}
-                      className="bg-amber-400 text-black font-bold text-xs px-3 py-1 rounded-lg flex items-center gap-1"
-                    >
-                      <Key size={12} />
-                      <span>{isKeyframeAtCurrent ? 'Remove Keyframe' : 'Add Keyframe'}</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleResetKeyframeAtPlayhead}
+                        className="px-2 py-1 rounded-lg bg-[#1c1d24] hover:bg-[#272934] border border-[#2f3240] text-zinc-200 text-[11px] font-medium cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAddKeyframe(false)}
+                        className="bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] hover:brightness-110 text-white font-bold text-xs px-3 py-1 rounded-lg flex items-center gap-1 cursor-pointer shadow-sm"
+                      >
+                        <Diamond size={11} />
+                        <span>{isKeyframeAtCurrent ? 'Remove Keyframe' : 'Add Keyframe'}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  {activeKeyframeClip.keyframes.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                      {activeKeyframeClip.keyframes.map((kf, idx) => {
+                        const isActiveKf = idx === activeKeyframeIndex;
+                        return (
+                          <button
+                            key={`${kf.time}-${idx}`}
+                            type="button"
+                            onClick={() => {
+                              setSelectedClipId(activeKeyframeClip.id);
+                              setCurrentTime(kf.time);
+                            }}
+                            className={`px-2 py-0.5 rounded-md text-[10.5px] font-mono-tabular flex items-center gap-1 shrink-0 border transition cursor-pointer ${
+                              isActiveKf
+                                ? 'bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] text-white border-purple-400'
+                                : 'bg-[#14151b] text-zinc-300 border-[#2c2f3b] hover:border-purple-400/60'
+                            }`}
+                          >
+                            <span className="inline-block w-1.5 h-1.5 rotate-45 bg-purple-300" />
+                            <span>{kf.time.toFixed(2)}s</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                     <div>
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                         <span>Pos X</span>
-                        <span className="font-mono-tabular">{Math.round(clipKeyframeTransform.x)}</span>
+                        <span className="font-mono-tabular">{Math.round(clipKeyframeTransform.x)}px</span>
                       </div>
                       <input
                         aria-label="Keyframe Position X"
@@ -2633,7 +3252,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     <div>
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                         <span>Pos Y</span>
-                        <span className="font-mono-tabular">{Math.round(clipKeyframeTransform.y)}</span>
+                        <span className="font-mono-tabular">{Math.round(clipKeyframeTransform.y)}px</span>
                       </div>
                       <input
                         aria-label="Keyframe Position Y"
@@ -2648,7 +3267,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     <div>
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                         <span>Scale</span>
-                        <span className="font-mono-tabular">{clipKeyframeTransform.scale.toFixed(1)}x</span>
+                        <span className="font-mono-tabular">{clipKeyframeTransform.scale.toFixed(2)}x</span>
                       </div>
                       <input
                         aria-label="Keyframe Scale"
@@ -2678,6 +3297,25 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         value={clipKeyframeTransform.rotation}
                         onChange={(e) =>
                           handleUpdateKeyframeProperty({ rotation: Number(e.target.value) })
+                        }
+                        className="w-full studio-slider bg-[#2a2f3d]"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+                        <span>Opacity</span>
+                        <span className="font-mono-tabular">
+                          {Math.round(clipKeyframeTransform.opacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        aria-label="Keyframe Opacity"
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={Math.round(clipKeyframeTransform.opacity * 100)}
+                        onChange={(e) =>
+                          handleUpdateKeyframeProperty({ opacity: Number(e.target.value) / 100 })
                         }
                         className="w-full studio-slider bg-[#2a2f3d]"
                       />
@@ -2745,7 +3383,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           <ArrowLeft size={14} />
                           <span>Effects</span>
                         </button>
-                        <div className="text-xs font-bold text-[#2ee5c8] truncate">
+                        <div className="text-xs font-bold text-purple-300 truncate">
                           Adjust · {activeEffectPreset.name}
                         </div>
                         <div className="flex items-center gap-2">
@@ -2770,7 +3408,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             type="button"
                             aria-label="Done adjusting effect"
                             onClick={() => setIsEffectAdjustOpen(false)}
-                            className="w-7 h-7 rounded-full bg-[#2ee5c8] text-black flex items-center justify-center cursor-pointer"
+                            className="w-7 h-7 rounded-full bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white flex items-center justify-center cursor-pointer"
                           >
                             <Check size={14} strokeWidth={2.6} />
                           </button>
@@ -2799,7 +3437,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             }}
                             className="flex-1 studio-slider bg-[#2b2b30]"
                           />
-                          <span className="text-xs font-mono-tabular text-[#2ee5c8] w-10 text-right">
+                          <span className="text-xs font-mono-tabular text-purple-300 w-10 text-right">
                             {currentIntensity}%
                           </span>
                         </div>
@@ -2826,7 +3464,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             }}
                             className="flex-1 studio-slider bg-[#2b2b30]"
                           />
-                          <span className="text-xs font-mono-tabular text-[#2ee5c8] w-10 text-right">
+                          <span className="text-xs font-mono-tabular text-purple-300 w-10 text-right">
                             {currentSpeed.toFixed(1)}s
                           </span>
                         </div>
@@ -2852,7 +3490,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             }}
                             className="flex-1 studio-slider bg-[#2b2b30]"
                           />
-                          <span className="text-xs font-mono-tabular text-[#2ee5c8] w-10 text-right">
+                          <span className="text-xs font-mono-tabular text-purple-300 w-10 text-right">
                             {currentRange}%
                           </span>
                         </div>
@@ -2908,7 +3546,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         aria-pressed={showBookmarkedEffects}
                         onClick={() => setShowBookmarkedEffects((v) => !v)}
                         className={`pb-2 shrink-0 transition cursor-pointer ${
-                          showBookmarkedEffects ? 'text-[#2ee5c8]' : 'text-zinc-400 hover:text-white'
+                          showBookmarkedEffects ? 'text-purple-400' : 'text-zinc-400 hover:text-white'
                         }`}
                       >
                         <Bookmark size={16} fill={showBookmarkedEffects ? 'currentColor' : 'none'} />
@@ -2931,7 +3569,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             >
                               {cat}
                               {selected && (
-                                <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-[#2ee5c8]" />
+                                <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-purple-500" />
                               )}
                             </button>
                           );
@@ -2958,7 +3596,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                   isActive
                                     ? isNone
                                       ? 'ring-2 ring-white'
-                                      : 'ring-2 ring-[#2ee5c8]'
+                                      : 'ring-2 ring-purple-500'
                                     : isNone
                                     ? 'ring-1 ring-[#35353c] group-hover:ring-zinc-400'
                                     : 'ring-1 ring-[#2e2e34] group-hover:ring-zinc-500'
@@ -2985,7 +3623,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                     )}
                                     {isActive && (
                                       <div className="absolute inset-0 bg-black/50 backdrop-blur-[1px] flex flex-col items-center justify-center gap-0.5 text-white">
-                                        <SlidersHorizontal size={14} className="text-[#2ee5c8]" />
+                                        <SlidersHorizontal size={14} className="text-purple-300" />
                                         <span className="text-[10px] font-bold tracking-tight">Adjust</span>
                                       </div>
                                     )}
@@ -3047,7 +3685,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           onClick={() => toggleBookmarkEffect(activeEffectPreset.id)}
                           className={`p-1.5 rounded-lg border transition cursor-pointer ${
                             bookmarkedEffects.includes(activeEffectPreset.id)
-                              ? 'border-[#2ee5c8] text-[#2ee5c8] bg-[#2ee5c8]/10'
+                              ? 'border-purple-500 text-purple-300 bg-purple-500/15'
                               : 'border-[#32323a] text-zinc-300 bg-[#232328]'
                           }`}
                         >
@@ -3059,7 +3697,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => setIsEffectAdjustOpen(true)}
-                          className="px-2.5 py-1 rounded-lg bg-[#2ee5c8] text-black text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] text-white text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <SlidersHorizontal size={11} />
                           <span>Adjust</span>
@@ -3069,6 +3707,24 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   </div>
                 );
               })()}
+
+              {/* ADVANCE EFFECT PANEL (Intentionally empty) */}
+              {activeTab === 'advance_effects' && (
+                <div className="flex flex-col h-full min-h-0" data-testid="advance-effects-sheet">
+                  <div className="flex items-center justify-between pb-2.5 border-b border-[#26262a] shrink-0">
+                    <span className="text-xs font-semibold text-white">Advance effect</span>
+                    <button
+                      type="button"
+                      aria-label="Close advance effect"
+                      onClick={() => setActiveTab('none')}
+                      className="w-8 h-8 rounded-full flex items-center justify-center text-white hover:bg-[#26262a] transition cursor-pointer"
+                    >
+                      <Check size={18} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                  <div data-testid="advance-effects-empty" className="flex-1 min-h-0" />
+                </div>
+              )}
 
               {/* FILTERS & QUALITY AI ENHANCEMENT PANEL (CapCut Search + Categories + 4-Column Grid Sheet) */}
               {activeTab === 'filters' && currentSelectedClip && (() => {
@@ -3149,7 +3805,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         aria-pressed={showBookmarkedFilters}
                         onClick={() => setShowBookmarkedFilters((v) => !v)}
                         className={`pb-2 shrink-0 transition cursor-pointer ${
-                          showBookmarkedFilters ? 'text-[#2ee5c8]' : 'text-zinc-400 hover:text-white'
+                          showBookmarkedFilters ? 'text-purple-400' : 'text-zinc-400 hover:text-white'
                         }`}
                       >
                         <Bookmark size={16} fill={showBookmarkedFilters ? 'currentColor' : 'none'} />
@@ -3172,7 +3828,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             >
                               {cat}
                               {selected && (
-                                <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-[#2ee5c8]" />
+                                <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-6 h-[2.5px] rounded-full bg-purple-500" />
                               )}
                             </button>
                           );
@@ -3203,7 +3859,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             }}
                             className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
                               currentSelectedClip.qualityEnhance?.autoEnhance
-                                ? 'bg-[#2ee5c8] text-black border-[#2ee5c8]'
+                                ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white border-purple-500'
                                 : 'bg-[#232328] text-zinc-200 border-[#32323a]'
                             }`}
                           >
@@ -3240,7 +3896,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                 }}
                                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
                                   currentMode === qMode.id
-                                    ? 'bg-[#2ee5c8]/20 border-[#2ee5c8] text-[#2ee5c8]'
+                                    ? 'bg-purple-500/20 border-purple-500 text-purple-300'
                                     : 'bg-[#232328] border-[#32323a] text-zinc-300'
                                 }`}
                               >
@@ -3278,7 +3934,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             }}
                             className="flex-1 max-w-xs studio-slider bg-[#2b2b30]"
                           />
-                          <span className="text-xs font-mono-tabular text-[#2ee5c8]">
+                          <span className="text-xs font-mono-tabular text-purple-300">
                             {currentSelectedClip.qualityEnhance?.noiseReduction ?? 0}%
                           </span>
                         </div>
@@ -3306,7 +3962,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                       active
                                         ? isNone
                                           ? 'ring-2 ring-white'
-                                          : 'ring-2 ring-[#2ee5c8]'
+                                          : 'ring-2 ring-purple-500'
                                         : isNone
                                         ? 'ring-1 ring-[#35353c] group-hover:ring-zinc-400'
                                         : 'ring-1 ring-[#2e2e34] group-hover:ring-zinc-500'
@@ -3367,7 +4023,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                               onChange={(e) => handleUpdateClipColor({ lutIntensity: Number(e.target.value) })}
                               className="flex-1 max-w-[140px] studio-slider bg-[#2b2b30]"
                             />
-                            <span className="text-[11px] font-mono-tabular text-[#2ee5c8] shrink-0">
+                            <span className="text-[11px] font-mono-tabular text-purple-300 shrink-0">
                               {currentSelectedClip.colorAdjustments.lutIntensity ?? 100}%
                             </span>
                           </div>
@@ -3380,7 +4036,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                 onClick={() => toggleBookmarkFilter(currentLut)}
                                 className={`p-1.5 rounded-lg border transition cursor-pointer ${
                                   bookmarkedFilters.includes(currentLut)
-                                    ? 'border-[#2ee5c8] text-[#2ee5c8] bg-[#2ee5c8]/10'
+                                    ? 'border-purple-500 text-purple-300 bg-purple-500/15'
                                     : 'border-[#32323a] text-zinc-300 bg-[#232328]'
                                 }`}
                               >
@@ -3396,7 +4052,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                 setIsColorSidebarOpen(true);
                                 setActiveTab('none');
                               }}
-                              className="text-[11px] font-semibold text-[#2ee5c8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                              className="text-[11px] font-semibold text-purple-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               Open HSL & Color
                             </button>
@@ -3650,7 +4306,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                             <div
                               className={`w-full aspect-square rounded-lg bg-[#252528] flex items-center justify-center transition text-zinc-200 ${
                                 active
-                                  ? 'border-2 border-[#2ee5c8]'
+                                  ? 'border-2 border-purple-500'
                                   : 'border border-transparent group-hover:border-zinc-500'
                               }`}
                             >
@@ -3686,7 +4342,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         }}
                         className={`text-xs font-medium px-1.5 py-1 rounded transition cursor-pointer ${
                           isInverted
-                            ? 'text-[#2ee5c8] font-semibold'
+                            ? 'text-purple-400 font-semibold'
                             : 'text-zinc-200 hover:text-white'
                         }`}
                       >
@@ -3708,694 +4364,757 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 );
               })()}
 
-              {/* BASIC TRANSFORM & OPACITY PANEL (Position X/Y, Zoom/Scale, Rotate, Opacity) */}
-              {activeTab === 'transform' && currentSelectedClip && (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-slate-400">Position, Scale, Rotate &amp; Opacity</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const updatedClips = project.clips.map((c) =>
-                          c.id === currentSelectedClip.id
-                            ? { ...c, transform: { x: 0, y: 0, scale: 1, rotation: 0 }, opacity: 100 }
-                            : c
-                        );
-                        commitProjectChange(
-                          { ...project, clips: updatedClips, updatedAt: Date.now() },
-                          'Reset basic transform'
-                        );
-                      }}
-                      className="text-[11px] text-purple-400 hover:underline cursor-pointer"
-                    >
-                      Reset
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                    <div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>Axis X</span>
-                        <span className="font-mono-tabular">{Math.round(baseTransform.x)}px</span>
-                      </div>
-                      <input
-                        aria-label="Basic Position X"
-                        type="range"
-                        min={-150}
-                        max={150}
-                        value={baseTransform.x}
-                        onChange={(e) => {
-                          const updatedClips = project.clips.map((c) =>
-                            c.id === currentSelectedClip.id
-                              ? { ...c, transform: { ...baseTransform, x: Number(e.target.value) } }
-                              : c
-                          );
-                          commitProjectChange(
-                            { ...project, clips: updatedClips, updatedAt: Date.now() },
-                            'Move X position',
-                            { coalesceKey: `transformX:${currentSelectedClip.id}` }
-                          );
-                        }}
-                        className="w-full studio-slider bg-[#2a2f3d]"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>Axis Y</span>
-                        <span className="font-mono-tabular">{Math.round(baseTransform.y)}px</span>
-                      </div>
-                      <input
-                        aria-label="Basic Position Y"
-                        type="range"
-                        min={-150}
-                        max={150}
-                        value={baseTransform.y}
-                        onChange={(e) => {
-                          const updatedClips = project.clips.map((c) =>
-                            c.id === currentSelectedClip.id
-                              ? { ...c, transform: { ...baseTransform, y: Number(e.target.value) } }
-                              : c
-                          );
-                          commitProjectChange(
-                            { ...project, clips: updatedClips, updatedAt: Date.now() },
-                            'Move Y position',
-                            { coalesceKey: `transformY:${currentSelectedClip.id}` }
-                          );
-                        }}
-                        className="w-full studio-slider bg-[#2a2f3d]"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>Zoom</span>
-                        <span className="font-mono-tabular">{baseTransform.scale.toFixed(2)}x</span>
-                      </div>
-                      <input
-                        aria-label="Basic Scale Zoom"
-                        type="range"
-                        min={0.4}
-                        max={2.5}
-                        step={0.05}
-                        value={baseTransform.scale}
-                        onChange={(e) => {
-                          const updatedClips = project.clips.map((c) =>
-                            c.id === currentSelectedClip.id
-                              ? { ...c, transform: { ...baseTransform, scale: Number(e.target.value) } }
-                              : c
-                          );
-                          commitProjectChange(
-                            { ...project, clips: updatedClips, updatedAt: Date.now() },
-                            'Zoom clip',
-                            { coalesceKey: `transformScale:${currentSelectedClip.id}` }
-                          );
-                        }}
-                        className="w-full studio-slider bg-[#2a2f3d]"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>Rotate</span>
-                        <span className="font-mono-tabular">{Math.round(baseTransform.rotation)}°</span>
-                      </div>
-                      <input
-                        aria-label="Basic Rotate"
-                        type="range"
-                        min={-180}
-                        max={180}
-                        value={baseTransform.rotation}
-                        onChange={(e) => {
-                          const updatedClips = project.clips.map((c) =>
-                            c.id === currentSelectedClip.id
-                              ? { ...c, transform: { ...baseTransform, rotation: Number(e.target.value) } }
-                              : c
-                          );
-                          commitProjectChange(
-                            { ...project, clips: updatedClips, updatedAt: Date.now() },
-                            'Rotate transform',
-                            { coalesceKey: `transformRot:${currentSelectedClip.id}` }
-                          );
-                        }}
-                        className="w-full studio-slider bg-[#2a2f3d]"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>Opacity</span>
-                        <span className="font-mono-tabular">{currentSelectedClip.opacity ?? 100}%</span>
-                      </div>
-                      <input
-                        aria-label="Clip opacity"
-                        type="range"
-                        min={10}
-                        max={100}
-                        value={currentSelectedClip.opacity ?? 100}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          const updatedClips = project.clips.map((c) =>
-                            c.id === currentSelectedClip.id ? { ...c, opacity: val } : c
-                          );
-                          commitProjectChange(
-                            { ...project, clips: updatedClips, updatedAt: Date.now() },
-                            'Adjust clip opacity',
-                            { coalesceKey: `clipOpacity:${currentSelectedClip.id}` }
-                          );
-                        }}
-                        className="w-full studio-slider bg-[#2a2f3d]"
-                      />
-                    </div>
-                  </div>
-                </div>
+              {/* BASIC SHAPES & MOTION STUDIO PANEL */}
+              {activeTab === 'transform' && (
+                <BasicStudioPanel
+                  selectedClip={currentSelectedClip}
+                  shapeLayers={project.shapeLayers || []}
+                  selectedShapeId={selectedShapeId}
+                  currentTime={currentTime}
+                  onSelectShapeLayer={(id) => setSelectedShapeId(id)}
+                  onPickShape={handlePickBasicShape}
+                  onUpdateShapeLayer={handleUpdateBasicShape}
+                  onDeleteShapeLayer={handleDeleteBasicShape}
+                  onUpdateClipBasic={handleUpdateClipBasicTransform}
+                  onToggleKeyframe={() => handleAddKeyframe(false)}
+                  onDone={() => setActiveTab('none')}
+                />
               )}
 
-              {/* TEXT, 62 FONTS, TEXT EFFECTS & TEMPLATES PANEL */}
+              {/* CAPCUT TEXT BOTTOM SHEET (Image 1: Input + Check, Fonts | Styles | Effects | Animations | Bubbles | Presets) */}
               {activeTab === 'text' && (() => {
                 const selectedTextObj = selectedTextId
                   ? project.textOverlays.find((t) => t.id === selectedTextId) || null
-                  : null;
+                  : project.textOverlays.find(
+                      (t) => currentTime >= t.startTime && currentTime <= t.startTime + t.duration
+                    ) || null;
                 const filteredFonts = fontSearchQuery.trim()
                   ? FONTS_LIST.filter((f) =>
                       f.name.toLowerCase().includes(fontSearchQuery.trim().toLowerCase())
                     )
                   : FONTS_LIST;
+                const filteredTextAnims = TEXT_ANIMATION_PRESETS.filter(
+                  (p) =>
+                    p.direction === textAnimDirection &&
+                    (!textAnimSearchQuery.trim() ||
+                      p.name.toLowerCase().includes(textAnimSearchQuery.trim().toLowerCase()))
+                );
+                const ensureActiveText = (patch?: Partial<TextOverlay>) => {
+                  if (selectedTextObj) {
+                    if (patch) handleUpdateTextOverlay(selectedTextObj.id, patch);
+                    return selectedTextObj;
+                  }
+                  const created: TextOverlay = {
+                    id: `text_${Date.now()}`,
+                    text: isCaptionMode ? 'NEW CAPTION' : 'ANIMATION',
+                    startTime: Number(currentTime.toFixed(2)),
+                    duration: 3.5,
+                    x: 0,
+                    y: 0,
+                    fontSize: isCaptionMode ? 16 : 24,
+                    color: '#ffffff',
+                    fontFamily: 'Outfit',
+                    animation: 'none',
+                    animationDuration: 0.6,
+                    keyframes: [],
+                    isCaption: isCaptionMode,
+                    ...patch,
+                  };
+                  commitProjectChange(
+                    {
+                      ...project,
+                      textOverlays: [...project.textOverlays, created],
+                      updatedAt: Date.now(),
+                    },
+                    isCaptionMode ? 'Add caption' : 'Add text'
+                  );
+                  setSelectedTextId(created.id);
+                  playSoundEffect('sfx_pop');
+                  return created;
+                };
+
+                const textTabs: {
+                  id: 'fonts' | 'style' | 'effects' | 'animations' | 'bubbles' | 'presets';
+                  label: string;
+                }[] = [
+                  { id: 'fonts', label: 'Fonts' },
+                  { id: 'style', label: 'Styles' },
+                  { id: 'effects', label: 'Effects' },
+                  { id: 'animations', label: 'Animations' },
+                  { id: 'bubbles', label: 'Bubbles' },
+                  { id: 'presets', label: 'Presets' },
+                ];
 
                 return (
-                <div className="space-y-2">
-                  <div className="sticky top-[36px] z-20 -mx-3 px-3 pt-1 pb-1.5 bg-[#1b1b1b] flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                <div className="flex flex-col h-full min-h-0">
+                  {/* Top Pill Text Input + Expand Icon + Right ✓ Confirm Button */}
+                  <div className="px-3 pt-2.5 pb-1.5 flex items-center gap-2.5 shrink-0">
+                    <div className="flex-1 h-9 rounded-lg bg-[#26272c] border border-[#32333b] px-3 flex items-center gap-2">
+                      <input
+                        type="text"
+                        aria-label="Text overlay content"
+                        placeholder={isCaptionMode ? 'Type caption...' : 'Enter text...'}
+                        value={selectedTextObj?.text ?? ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (selectedTextObj) {
+                            handleUpdateTextOverlay(selectedTextObj.id, { text: val }, false);
+                          } else if (val.trim()) {
+                            ensureActiveText({ text: val });
+                          }
+                        }}
+                        className="flex-1 bg-transparent text-xs text-white placeholder:text-zinc-500 focus:outline-none min-w-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setIsTextSheetExpanded((v) => !v)}
+                        aria-label={isTextSheetExpanded ? 'Collapse text editor' : 'Expand text editor'}
+                        className="text-zinc-400 hover:text-white shrink-0 cursor-pointer"
+                      >
+                        {isTextSheetExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setTextSubTab('editor')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
-                        textSubTab === 'editor'
-                          ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white'
-                          : 'bg-[#222632] text-slate-300'
-                      }`}
+                      data-testid="capcut-text-confirm"
+                      aria-label="Done editing text"
+                      onClick={() => setActiveTab('none')}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center text-white hover:bg-[#25262c] shrink-0 cursor-pointer"
                     >
-                      Text
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTextSubTab('fonts')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
-                        textSubTab === 'fonts'
-                          ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white'
-                          : 'bg-[#222632] text-slate-300'
-                      }`}
-                    >
-                      Fonts ({FONTS_LIST.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTextSubTab('style')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
-                        textSubTab === 'style'
-                          ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white'
-                          : 'bg-[#222632] text-slate-300'
-                      }`}
-                    >
-                      Style &amp; FX
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTextSubTab('templates')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer ${
-                        textSubTab === 'templates'
-                          ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white'
-                          : 'bg-[#222632] text-slate-300'
-                      }`}
-                    >
-                      Templates
+                      <Check size={19} strokeWidth={2.2} />
                     </button>
                   </div>
 
-                  {textSubTab === 'templates' ? (
-                    <div className="grid grid-cols-3 sm:grid-cols-7 gap-2">
-                      {TEXT_TEMPLATE_PRESETS.map((tmpl) => (
+                  {/* Underlined Horizontal Tabs: Fonts | Styles | Effects | Animations | Bubbles | Presets */}
+                  <div className="px-3 border-b border-[#25262c] flex items-center justify-between gap-1 overflow-x-auto no-scrollbar shrink-0">
+                    {textTabs.map((tab) => {
+                      const isTabActive = textSubTab === tab.id;
+                      return (
                         <button
-                          key={tmpl.id}
+                          key={tab.id}
                           type="button"
-                          onClick={() => {
-                            const newText: TextOverlay = {
-                              id: `text_${Date.now()}`,
-                              text: tmpl.text,
-                              startTime: Number(currentTime.toFixed(2)),
-                              duration: 3.5,
-                              x: 0,
-                              y: 0,
-                              fontSize: tmpl.fontSize,
-                              color: tmpl.color,
-                              bgColor: tmpl.bgColor === 'transparent' ? undefined : tmpl.bgColor,
-                              strokeColor: tmpl.strokeColor,
-                              fontFamily: tmpl.fontFamily,
-                              glowEnabled: tmpl.glowEnabled,
-                              animation: 'zoom',
-                              keyframes: [],
-                            };
-                            commitProjectChange(
-                              {
-                                ...project,
-                                textOverlays: [...project.textOverlays, newText],
-                                updatedAt: Date.now(),
-                              },
-                              `Add ${tmpl.label} template`
-                            );
-                            setSelectedTextId(newText.id);
-                          }}
-                          className="p-2 rounded-xl bg-[#101218] border border-[#2a2f3d] hover:border-purple-500 text-center transition cursor-pointer"
+                          onClick={() => setTextSubTab(tab.id)}
+                          className={`relative py-2 px-1.5 text-[11.5px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition ${
+                            isTabActive ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
                         >
-                          <div
-                            className="text-xs font-bold truncate"
-                            style={{ color: tmpl.color, fontFamily: `'${tmpl.fontFamily}', sans-serif` }}
-                          >
-                            {tmpl.label}
-                          </div>
+                          <span>{tab.label}</span>
+                          {isTabActive && (
+                            <span className="absolute left-1 right-1 bottom-0 h-[2.5px] rounded-full bg-purple-500" />
+                          )}
                         </button>
-                      ))}
-                    </div>
-                  ) : textSubTab === 'fonts' ? (
-                    <div className="space-y-2">
-                      <div className="flex items-center gap-2">
-                        <div className="relative flex-1">
-                          <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
-                          <input
-                            type="text"
-                            value={fontSearchQuery}
-                            onChange={(e) => setFontSearchQuery(e.target.value)}
-                            placeholder="Search 60+ fonts (Poppins, Hind, Bebas...)"
-                            aria-label="Search fonts"
-                            className="w-full bg-[#101218] border border-[#2a2f3d] rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500"
-                          />
-                        </div>
-                        {!selectedTextObj && (
-                          <button
-                            type="button"
-                            onClick={() => handleAddText('Poppins', 'NEW TITLE', isCaptionMode)}
-                            className="bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold text-xs px-3 py-1.5 rounded-lg shrink-0 cursor-pointer"
-                          >
-                            + Add
-                          </button>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-32 overflow-y-auto custom-scrollbar pr-1">
-                        {filteredFonts.map((f) => {
-                          const isCurrent = selectedTextObj?.fontFamily === f.id;
-                          return (
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Text Tab Content */}
+                  <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3 py-2.5">
+                    {textSubTab === 'animations' ? (
+                      <div className="space-y-2.5">
+                        {/* Search + In | Out | Loop + Duration Readout */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-3.5">
                             <button
-                              key={f.id}
                               type="button"
-                              onClick={() => {
-                                if (selectedTextObj) {
-                                  handleUpdateTextOverlay(selectedTextObj.id, { fontFamily: f.id });
-                                } else {
-                                  handleAddText(f.id, isCaptionMode ? 'NEW CAPTION' : 'NEW TITLE', isCaptionMode);
-                                }
-                              }}
-                              className={`px-2 py-2 rounded-lg text-xs truncate text-center transition cursor-pointer ${
-                                isCurrent
-                                  ? 'bg-[#2a2f3d] text-white ring-2 ring-white'
-                                  : 'bg-[#101218] text-slate-200 border border-[#232734] hover:border-zinc-500'
+                              aria-label="Search text animations"
+                              onClick={() => setTextAnimSearchOpen((v) => !v)}
+                              className={`p-1 rounded-md cursor-pointer ${
+                                textAnimSearchOpen ? 'text-purple-400' : 'text-zinc-300 hover:text-white'
                               }`}
-                              style={{ fontFamily: `'${f.id}', sans-serif` }}
                             >
-                              {f.name}
+                              <Search size={15} />
                             </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : textSubTab === 'style' ? (
-                    <div className="space-y-2">
-                      {/* Text Effects Cards */}
-                      <div>
-                        <div className="text-[10px] font-semibold text-zinc-400 mb-1">Text Effects</div>
-                        <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                          {TEXT_EFFECT_PRESETS.map((fx) => {
-                            const isFxActive = (selectedTextObj?.textEffect || 'none') === fx.id;
-                            const fxCss = getTextEffectStyle(fx.id, selectedTextObj?.color || '#ffffff');
-                            return (
+                            {(['in', 'out', 'loop'] as const).map((dir) => (
                               <button
-                                key={fx.id}
+                                key={dir}
                                 type="button"
-                                onClick={() => {
-                                  if (selectedTextObj) {
-                                    handleUpdateTextOverlay(selectedTextObj.id, { textEffect: fx.id });
-                                  } else {
-                                    showNotice('Select or add a text layer first');
-                                  }
-                                }}
-                                className={`min-w-[62px] px-1.5 py-1 rounded-lg bg-[#101218] flex flex-col items-center gap-0.5 shrink-0 cursor-pointer ${
-                                  isFxActive ? 'ring-2 ring-white' : 'border border-[#262a36]'
+                                onClick={() => setTextAnimDirection(dir)}
+                                className={`text-xs font-semibold capitalize cursor-pointer transition ${
+                                  textAnimDirection === dir
+                                    ? 'text-white'
+                                    : 'text-zinc-500 hover:text-zinc-300'
                                 }`}
                               >
-                                <span className="w-11 h-6 flex items-center justify-center rounded overflow-hidden">
+                                {dir}
+                              </button>
+                            ))}
+                          </div>
+
+                          {selectedTextObj && selectedTextObj.animation !== 'none' && (
+                            <div className="flex items-center gap-1.5 w-28">
+                              <input
+                                type="range"
+                                aria-label="Text animation duration"
+                                min={0.2}
+                                max={2.5}
+                                step={0.1}
+                                value={selectedTextObj.animationDuration ?? 0.6}
+                                onChange={(e) =>
+                                  handleUpdateTextOverlay(
+                                    selectedTextObj.id,
+                                    { animationDuration: Number(e.target.value) },
+                                    false
+                                  )
+                                }
+                                className="w-full studio-slider bg-[#2b2d36]"
+                              />
+                              <span className="text-[10px] text-zinc-400 tabular-nums shrink-0">
+                                {(selectedTextObj.animationDuration ?? 0.6).toFixed(1)}s
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {textAnimSearchOpen && (
+                          <input
+                            type="text"
+                            value={textAnimSearchQuery}
+                            onChange={(e) => setTextAnimSearchQuery(e.target.value)}
+                            placeholder="Search text animations..."
+                            aria-label="Filter text animations"
+                            className="w-full bg-[#24252a] border border-[#343640] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500"
+                          />
+                        )}
+
+                        {/* 4-Column CapCut Animation Grid */}
+                        <div className="grid grid-cols-4 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              ensureActiveText({ animation: 'none' });
+                            }}
+                            className="flex flex-col items-center gap-1 cursor-pointer group"
+                          >
+                            <div
+                              className={`w-full aspect-square rounded-xl bg-[#24252a] flex items-center justify-center border-2 transition ${
+                                !selectedTextObj || selectedTextObj.animation === 'none'
+                                  ? 'border-white'
+                                  : 'border-transparent group-hover:border-zinc-600'
+                              }`}
+                            >
+                              <Ban size={20} className="text-zinc-300" />
+                            </div>
+                            <span className="text-[10px] text-zinc-200 truncate max-w-full">
+                              None
+                            </span>
+                          </button>
+
+                          {filteredTextAnims.map((preset) => {
+                            const isActiveAnim = selectedTextObj?.animation === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  ensureActiveText({ animation: preset.id as TextAnimationId });
+                                  playSoundEffect('sfx_pop');
+                                }}
+                                className="flex flex-col items-center gap-1 cursor-pointer group"
+                              >
+                                <div
+                                  className={`w-full aspect-square rounded-xl bg-[#24252a] relative overflow-hidden flex items-center justify-center border-2 transition ${
+                                    isActiveAnim
+                                      ? 'border-purple-500 ring-1 ring-purple-400'
+                                      : 'border-transparent group-hover:border-zinc-600'
+                                  }`}
+                                >
                                   <span
-                                    className="text-xs font-bold leading-none"
-                                    style={{
-                                      ...fxCss,
-                                      padding: fx.id === 'sunset_box' || fx.id === 'cinema_sub' ? '2px 5px' : undefined,
-                                    }}
+                                    className={`text-[13px] font-extrabold tracking-tight select-none ${preset.accentStyle}`}
                                   >
-                                    Aa
+                                    {preset.previewText}
                                   </span>
-                                </span>
-                                <span className="text-[9px] text-zinc-300 truncate max-w-[58px]">
-                                  {fx.name}
+                                </div>
+                                <span
+                                  className={`text-[10px] truncate max-w-full ${
+                                    isActiveAnim ? 'text-purple-300 font-semibold' : 'text-zinc-300'
+                                  }`}
+                                >
+                                  {preset.name}
                                 </span>
                               </button>
                             );
                           })}
                         </div>
                       </div>
-
-                      {/* 12 Color Swatches + Style Toggles */}
-                      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                        {TEXT_COLOR_SWATCHES.map((color) => (
+                    ) : textSubTab === 'fonts' ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
+                            <input
+                              type="text"
+                              value={fontSearchQuery}
+                              onChange={(e) => setFontSearchQuery(e.target.value)}
+                              placeholder="Search 60+ fonts (Poppins, Hind, Bebas...)"
+                              aria-label="Search fonts"
+                              className="w-full bg-[#24252a] border border-[#343640] rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500"
+                            />
+                          </div>
+                          {!selectedTextObj && (
+                            <button
+                              type="button"
+                              onClick={() => handleAddText('Poppins', 'NEW TITLE', isCaptionMode)}
+                              className="bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold text-xs px-3 py-1.5 rounded-lg shrink-0 cursor-pointer"
+                            >
+                              + Add
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
+                          {filteredFonts.map((f) => {
+                            const isCurrent = selectedTextObj?.fontFamily === f.id;
+                            return (
+                              <button
+                                key={f.id}
+                                type="button"
+                                onClick={() => ensureActiveText({ fontFamily: f.id })}
+                                className={`px-2 py-2 rounded-lg text-xs truncate text-center transition cursor-pointer ${
+                                  isCurrent
+                                    ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white ring-2 ring-purple-400 font-semibold'
+                                    : 'bg-[#24252a] text-slate-200 border border-[#31323a] hover:border-zinc-500'
+                                }`}
+                                style={{ fontFamily: `'${f.id}', sans-serif` }}
+                              >
+                                {f.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : textSubTab === 'effects' ? (
+                      <div className="grid grid-cols-4 gap-2">
+                        {TEXT_EFFECT_PRESETS.map((fx) => {
+                          const isFxActive = (selectedTextObj?.textEffect || 'none') === fx.id;
+                          const fxCss = getTextEffectStyle(fx.id, selectedTextObj?.color || '#ffffff');
+                          return (
+                            <button
+                              key={fx.id}
+                              type="button"
+                              onClick={() => {
+                                ensureActiveText({ textEffect: fx.id });
+                                playSoundEffect('sfx_pop');
+                              }}
+                              className="flex flex-col items-center gap-1 cursor-pointer group"
+                            >
+                              <div
+                                className={`w-full aspect-square rounded-xl bg-[#24252a] flex items-center justify-center border-2 transition ${
+                                  isFxActive
+                                    ? 'border-purple-500 ring-1 ring-purple-400'
+                                    : 'border-transparent group-hover:border-zinc-600'
+                                }`}
+                              >
+                                <span
+                                  className="text-base font-extrabold leading-none"
+                                  style={{
+                                    ...fxCss,
+                                    padding:
+                                      fx.id === 'sunset_box' || fx.id === 'cinema_sub'
+                                        ? '3px 6px'
+                                        : undefined,
+                                  }}
+                                >
+                                  Aa
+                                </span>
+                              </div>
+                              <span
+                                className={`text-[10px] truncate max-w-full ${
+                                  isFxActive ? 'text-purple-300 font-semibold' : 'text-zinc-300'
+                                }`}
+                              >
+                                {fx.name}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : textSubTab === 'bubbles' ? (
+                      <div className="grid grid-cols-4 gap-2">
+                        {TEXT_BUBBLE_PRESETS.map((bubble) => {
+                          const isBubbleActive = selectedTextObj?.bubbleStyle === bubble.id;
+                          return (
+                            <button
+                              key={bubble.id}
+                              type="button"
+                              onClick={() => {
+                                ensureActiveText({
+                                  bubbleStyle: bubble.id,
+                                  bgColor: bubble.bgColor,
+                                  strokeColor: bubble.strokeColor,
+                                  color: bubble.color,
+                                });
+                                playSoundEffect('sfx_pop');
+                              }}
+                              className="flex flex-col items-center gap-1 cursor-pointer group"
+                            >
+                              <div
+                                className={`w-full aspect-square rounded-xl bg-[#24252a] flex items-center justify-center border-2 transition px-1.5 ${
+                                  isBubbleActive
+                                    ? 'border-purple-500 ring-1 ring-purple-400'
+                                    : 'border-transparent group-hover:border-zinc-600'
+                                }`}
+                              >
+                                <span
+                                  className="px-2 py-0.5 rounded-md text-[11px] font-bold truncate"
+                                  style={{
+                                    background: bubble.bgColor || 'transparent',
+                                    color: bubble.color,
+                                    border: bubble.strokeColor
+                                      ? `1.5px solid ${bubble.strokeColor}`
+                                      : '1px dashed rgba(255,255,255,0.2)',
+                                  }}
+                                >
+                                  ABC
+                                </span>
+                              </div>
+                              <span
+                                className={`text-[10px] truncate max-w-full ${
+                                  isBubbleActive ? 'text-purple-300 font-semibold' : 'text-zinc-300'
+                                }`}
+                              >
+                                {bubble.name}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : textSubTab === 'presets' ? (
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                        {TEXT_TEMPLATE_PRESETS.map((tmpl) => (
                           <button
-                            key={color}
+                            key={tmpl.id}
                             type="button"
-                            aria-label={`Text color ${color}`}
                             onClick={() => {
-                              if (selectedTextObj) {
-                                handleUpdateTextOverlay(selectedTextObj.id, { color });
-                              }
+                              const newText: TextOverlay = {
+                                id: `text_${Date.now()}`,
+                                text: tmpl.text,
+                                startTime: Number(currentTime.toFixed(2)),
+                                duration: 3.5,
+                                x: 0,
+                                y: 0,
+                                fontSize: tmpl.fontSize,
+                                color: tmpl.color,
+                                bgColor: tmpl.bgColor === 'transparent' ? undefined : tmpl.bgColor,
+                                strokeColor: tmpl.strokeColor,
+                                fontFamily: tmpl.fontFamily,
+                                glowEnabled: tmpl.glowEnabled,
+                                animation: 'zoom',
+                                keyframes: [],
+                              };
+                              commitProjectChange(
+                                {
+                                  ...project,
+                                  textOverlays: [...project.textOverlays, newText],
+                                  updatedAt: Date.now(),
+                                },
+                                `Add ${tmpl.label} template`
+                              );
+                              setSelectedTextId(newText.id);
                             }}
-                            className={`w-6 h-6 rounded-full shrink-0 cursor-pointer ${
-                              selectedTextObj?.color === color
-                                ? 'ring-2 ring-white ring-offset-1 ring-offset-[#1b1b1b]'
-                                : 'border border-white/25'
-                            }`}
-                            style={{ backgroundColor: color }}
-                          />
+                            className="p-2.5 rounded-xl bg-[#24252a] border border-[#32343e] hover:border-purple-500 text-center transition cursor-pointer"
+                          >
+                            <div
+                              className="text-xs font-bold truncate"
+                              style={{ color: tmpl.color, fontFamily: `'${tmpl.fontFamily}', sans-serif` }}
+                            >
+                              {tmpl.label}
+                            </div>
+                          </button>
                         ))}
                       </div>
+                    ) : (
+                      /* STYLES TAB (12 color swatches, B/I/U/Glow/Align/Stroke/Shadow/BG, sliders, Split/Duplicate/Delete/Add) */
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                          {TEXT_COLOR_SWATCHES.map((color) => (
+                            <button
+                              key={color}
+                              type="button"
+                              aria-label={`Text color ${color}`}
+                              onClick={() => ensureActiveText({ color })}
+                              className={`w-6 h-6 rounded-full shrink-0 cursor-pointer ${
+                                selectedTextObj?.color === color
+                                  ? 'ring-2 ring-white ring-offset-1 ring-offset-[#16171a]'
+                                  : 'border border-white/25'
+                              }`}
+                              style={{ backgroundColor: color }}
+                            />
+                          ))}
+                        </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              bold: selectedTextObj.bold === false,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
-                            selectedTextObj?.bold !== false
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          B
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              italic: !selectedTextObj.italic,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] italic font-semibold cursor-pointer ${
-                            selectedTextObj?.italic
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          I
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="Underline text"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              underline: !selectedTextObj.underline,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center justify-center cursor-pointer ${
-                            selectedTextObj?.underline
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          <Underline size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              glowEnabled: !selectedTextObj.glowEnabled,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                            selectedTextObj?.glowEnabled
-                              ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          Glow
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="Cycle text alignment"
-                          onClick={() => {
-                            if (!selectedTextObj) return;
-                            const order = ['left', 'center', 'right'] as const;
-                            const cur = selectedTextObj.textAlign || 'center';
-                            const next = order[(order.indexOf(cur) + 1) % order.length];
-                            handleUpdateTextOverlay(selectedTextObj.id, { textAlign: next });
-                          }}
-                          className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#222632] text-zinc-200 flex items-center gap-1 cursor-pointer"
-                        >
-                          {selectedTextObj?.textAlign === 'left' ? (
-                            <AlignLeft size={12} />
-                          ) : selectedTextObj?.textAlign === 'right' ? (
-                            <AlignRight size={12} />
-                          ) : (
-                            <AlignCenter size={12} />
-                          )}
-                          <span className="capitalize">{selectedTextObj?.textAlign || 'center'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              strokeColor: selectedTextObj.strokeColor ? undefined : '#000000',
-                              strokeWidth: selectedTextObj.strokeColor ? 0 : 3,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                            selectedTextObj?.strokeColor
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          Stroke
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              shadowEnabled: selectedTextObj.shadowEnabled === false,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                            selectedTextObj?.shadowEnabled !== false
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          Shadow
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            selectedTextObj &&
-                            handleUpdateTextOverlay(selectedTextObj.id, {
-                              bgColor: selectedTextObj.bgColor ? undefined : 'rgba(0,0,0,0.68)',
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                            selectedTextObj?.bgColor
-                              ? 'bg-white text-black'
-                              : 'bg-[#222632] text-zinc-300'
-                          }`}
-                        >
-                          BG Box
-                        </button>
-                      </div>
-
-                      {selectedTextObj && (
-                        <>
-                          <div>
-                            <div className="text-[10px] font-semibold text-zinc-400 mb-1">Animation</div>
-                            <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                              {([
-                                { id: 'none', label: 'None' },
-                                { id: 'fade', label: 'Fade' },
-                                { id: 'zoom', label: 'Zoom' },
-                                { id: 'slide_up', label: 'Slide' },
-                                { id: 'bounce', label: 'Bounce' },
-                                { id: 'typewriter', label: 'Type' },
-                                { id: 'pop', label: 'Pop' },
-                              ] as const).map((animOpt) => (
-                                <button
-                                  key={animOpt.id}
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateTextOverlay(selectedTextObj.id, {
-                                      animation: animOpt.id,
-                                    })
-                                  }
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 cursor-pointer ${
-                                    selectedTextObj.animation === animOpt.id
-                                      ? 'bg-[#2ee5c8] text-black font-bold'
-                                      : 'bg-[#222632] text-zinc-300'
-                                  }`}
-                                >
-                                  {animOpt.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-0.5">
-                            <div>
-                              <div className="flex justify-between text-[10px] text-zinc-400">
-                                <span>Size</span>
-                                <span>{selectedTextObj.fontSize}px</span>
-                              </div>
-                              <input
-                                type="range"
-                                aria-label="Text size"
-                                min={12}
-                                max={72}
-                                value={selectedTextObj.fontSize}
-                                onChange={(e) =>
-                                  handleUpdateTextOverlay(
-                                    selectedTextObj.id,
-                                    { fontSize: Number(e.target.value) },
-                                    false
-                                  )
-                                }
-                                className="w-full studio-slider bg-[#2a2f3d]"
-                              />
-                            </div>
-                            <div>
-                              <div className="flex justify-between text-[10px] text-zinc-400">
-                                <span>Opacity</span>
-                                <span>{Math.round((selectedTextObj.opacity ?? 1) * 100)}%</span>
-                              </div>
-                              <input
-                                type="range"
-                                aria-label="Text opacity"
-                                min={10}
-                                max={100}
-                                value={Math.round((selectedTextObj.opacity ?? 1) * 100)}
-                                onChange={(e) =>
-                                  handleUpdateTextOverlay(
-                                    selectedTextObj.id,
-                                    { opacity: Number(e.target.value) / 100 },
-                                    false
-                                  )
-                                }
-                                className="w-full studio-slider bg-[#2a2f3d]"
-                              />
-                            </div>
-                            <div>
-                              <div className="flex justify-between text-[10px] text-zinc-400">
-                                <span>Rotate</span>
-                                <span>{selectedTextObj.rotation || 0}°</span>
-                              </div>
-                              <input
-                                type="range"
-                                aria-label="Text rotation"
-                                min={-180}
-                                max={180}
-                                value={selectedTextObj.rotation || 0}
-                                onChange={(e) =>
-                                  handleUpdateTextOverlay(
-                                    selectedTextObj.id,
-                                    { rotation: Number(e.target.value) },
-                                    false
-                                  )
-                                }
-                                className="w-full studio-slider bg-[#2a2f3d]"
-                              />
-                            </div>
-                            <div>
-                              <div className="flex justify-between text-[10px] text-zinc-400">
-                                <span>Spacing</span>
-                                <span>{selectedTextObj.letterSpacing || 0}px</span>
-                              </div>
-                              <input
-                                type="range"
-                                aria-label="Text letter spacing"
-                                min={0}
-                                max={20}
-                                value={selectedTextObj.letterSpacing || 0}
-                                onChange={(e) =>
-                                  handleUpdateTextOverlay(
-                                    selectedTextObj.id,
-                                    { letterSpacing: Number(e.target.value) },
-                                    false
-                                  )
-                                }
-                                className="w-full studio-slider bg-[#2a2f3d]"
-                              />
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex items-start gap-2">
-                        <textarea
-                          rows={2}
-                          aria-label="Text overlay content"
-                          placeholder="Select or add a text layer (multiline supported)..."
-                          value={selectedTextObj?.text || ''}
-                          onChange={(e) => {
-                            if (selectedTextObj) {
-                              handleUpdateTextOverlay(selectedTextObj.id, { text: e.target.value }, false);
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                bold: selectedTextObj?.bold === false,
+                              })
                             }
-                          }}
-                          className="flex-1 bg-[#101218] border border-[#2a2f3d] rounded-lg px-2.5 py-1.5 text-xs text-white resize-none focus:outline-none focus:border-purple-500"
-                        />
-                        <div className="flex flex-col gap-1 shrink-0">
-                          <div className="flex items-center gap-1">
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                              selectedTextObj?.bold !== false
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            B
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                italic: !selectedTextObj?.italic,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] italic font-semibold cursor-pointer ${
+                              selectedTextObj?.italic
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            I
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Underline text"
+                            onClick={() =>
+                              ensureActiveText({
+                                underline: !selectedTextObj?.underline,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center justify-center cursor-pointer ${
+                              selectedTextObj?.underline
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            <Underline size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                glowEnabled: !selectedTextObj?.glowEnabled,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                              selectedTextObj?.glowEnabled
+                                ? 'bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            Glow
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Cycle text alignment"
+                            onClick={() => {
+                              const order = ['left', 'center', 'right'] as const;
+                              const cur = selectedTextObj?.textAlign || 'center';
+                              const next = order[(order.indexOf(cur) + 1) % order.length];
+                              ensureActiveText({ textAlign: next });
+                            }}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#24252a] text-zinc-200 flex items-center gap-1 cursor-pointer"
+                          >
+                            {selectedTextObj?.textAlign === 'left' ? (
+                              <AlignLeft size={12} />
+                            ) : selectedTextObj?.textAlign === 'right' ? (
+                              <AlignRight size={12} />
+                            ) : (
+                              <AlignCenter size={12} />
+                            )}
+                            <span className="capitalize">{selectedTextObj?.textAlign || 'center'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                strokeColor: selectedTextObj?.strokeColor ? undefined : '#000000',
+                                strokeWidth: selectedTextObj?.strokeColor ? 0 : 3,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                              selectedTextObj?.strokeColor
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            Stroke
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                shadowEnabled: selectedTextObj?.shadowEnabled === false,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                              selectedTextObj?.shadowEnabled !== false
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            Shadow
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              ensureActiveText({
+                                bgColor: selectedTextObj?.bgColor ? undefined : 'rgba(0,0,0,0.68)',
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                              selectedTextObj?.bgColor
+                                ? 'bg-white text-black'
+                                : 'bg-[#24252a] text-zinc-300'
+                            }`}
+                          >
+                            BG Box
+                          </button>
+                        </div>
+
+                        {selectedTextObj && (
+                          <>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              <div>
+                                <div className="flex justify-between text-[10px] text-zinc-400">
+                                  <span>Size</span>
+                                  <span>{selectedTextObj.fontSize}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  aria-label="Text size"
+                                  min={12}
+                                  max={72}
+                                  value={selectedTextObj.fontSize}
+                                  onChange={(e) =>
+                                    handleUpdateTextOverlay(
+                                      selectedTextObj.id,
+                                      { fontSize: Number(e.target.value) },
+                                      false
+                                    )
+                                  }
+                                  className="w-full studio-slider bg-[#2b2d36]"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[10px] text-zinc-400">
+                                  <span>Opacity</span>
+                                  <span>{Math.round((selectedTextObj.opacity ?? 1) * 100)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  aria-label="Text opacity"
+                                  min={10}
+                                  max={100}
+                                  value={Math.round((selectedTextObj.opacity ?? 1) * 100)}
+                                  onChange={(e) =>
+                                    handleUpdateTextOverlay(
+                                      selectedTextObj.id,
+                                      { opacity: Number(e.target.value) / 100 },
+                                      false
+                                    )
+                                  }
+                                  className="w-full studio-slider bg-[#2b2d36]"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[10px] text-zinc-400">
+                                  <span>Rotate</span>
+                                  <span>{selectedTextObj.rotation || 0}°</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  aria-label="Text rotation"
+                                  min={-180}
+                                  max={180}
+                                  value={selectedTextObj.rotation || 0}
+                                  onChange={(e) =>
+                                    handleUpdateTextOverlay(
+                                      selectedTextObj.id,
+                                      { rotation: Number(e.target.value) },
+                                      false
+                                    )
+                                  }
+                                  className="w-full studio-slider bg-[#2b2d36]"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[10px] text-zinc-400">
+                                  <span>Spacing</span>
+                                  <span>{selectedTextObj.letterSpacing || 0}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  aria-label="Text letter spacing"
+                                  min={0}
+                                  max={20}
+                                  value={selectedTextObj.letterSpacing || 0}
+                                  onChange={(e) =>
+                                    handleUpdateTextOverlay(
+                                      selectedTextObj.id,
+                                      { letterSpacing: Number(e.target.value) },
+                                      false
+                                    )
+                                  }
+                                  className="w-full studio-slider bg-[#2b2d36]"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] text-zinc-400 shrink-0">Duration</span>
+                              <input
+                                type="range"
+                                aria-label="Text duration"
+                                min={0.5}
+                                max={12}
+                                step={0.5}
+                                value={selectedTextObj.duration}
+                                onChange={(e) =>
+                                  handleUpdateTextOverlay(
+                                    selectedTextObj.id,
+                                    { duration: Number(e.target.value) },
+                                    false
+                                  )
+                                }
+                                className="flex-1 studio-slider bg-[#2b2d36]"
+                              />
+                              <span className="text-[10px] text-zinc-300 font-mono-tabular w-9 text-right">
+                                {selectedTextObj.duration.toFixed(1)}s
+                              </span>
+                            </div>
+                          </>
+                        )}
+
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                          <div className="flex items-center gap-1.5">
                             {selectedTextObj && (
                               <>
                                 <button
                                   type="button"
                                   aria-label="Split selected text at playhead"
-                                  title="Split text at playhead"
                                   onClick={() => handleSplitTextOverlay(selectedTextObj.id)}
-                                  className="px-2 py-1 bg-[#222632] hover:bg-[#2d3242] text-zinc-200 rounded-lg text-[10.5px] font-medium flex items-center justify-center shrink-0 cursor-pointer"
+                                  className="px-2.5 py-1 bg-[#24252a] hover:bg-[#2f3138] text-zinc-200 rounded-lg text-[10.5px] font-medium flex items-center gap-1 cursor-pointer"
                                 >
                                   <Scissors size={12} />
+                                  <span>Split</span>
                                 </button>
                                 <button
                                   type="button"
                                   aria-label="Duplicate selected text"
                                   onClick={() => handleDuplicateText(selectedTextObj.id)}
-                                  className="px-2 py-1 bg-[#222632] hover:bg-[#2d3242] text-zinc-200 rounded-lg text-[10.5px] font-medium flex items-center justify-center shrink-0 cursor-pointer"
+                                  className="px-2.5 py-1 bg-[#24252a] hover:bg-[#2f3138] text-zinc-200 rounded-lg text-[10.5px] font-medium flex items-center gap-1 cursor-pointer"
                                 >
                                   <Copy size={12} />
+                                  <span>Duplicate</span>
                                 </button>
                                 <button
                                   type="button"
                                   aria-label="Delete selected text"
                                   onClick={() => handleDeleteText(selectedTextObj.id)}
-                                  className="px-2 py-1 bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 rounded-lg text-[10.5px] font-medium flex items-center justify-center shrink-0 cursor-pointer"
+                                  className="px-2.5 py-1 bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 rounded-lg text-[10.5px] font-medium flex items-center gap-1 cursor-pointer"
                                 >
                                   <Trash2 size={12} />
+                                  <span>Delete</span>
                                 </button>
                               </>
                             )}
@@ -4409,68 +5128,14 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                 isCaptionMode
                               )
                             }
-                            className="bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold text-xs px-3 py-1 rounded-lg shrink-0 cursor-pointer"
+                            className="bg-gradient-to-r from-[#7c3aed] to-[#2e1065] text-white font-bold text-[11px] px-3 py-1 rounded-lg shrink-0 cursor-pointer"
                           >
                             {isCaptionMode ? '+ Add Caption' : '+ Add Text'}
                           </button>
                         </div>
                       </div>
-
-                      <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-                        {FONTS_LIST.slice(0, 14).map((f) => (
-                          <button
-                            key={f.id}
-                            type="button"
-                            onClick={() => {
-                              if (selectedTextObj) {
-                                handleUpdateTextOverlay(selectedTextObj.id, { fontFamily: f.id });
-                              }
-                            }}
-                            className={`px-2.5 py-1 text-xs rounded-lg shrink-0 cursor-pointer ${
-                              selectedTextObj?.fontFamily === f.id
-                                ? 'bg-white text-black font-semibold'
-                                : 'bg-[#222632] text-slate-200'
-                            }`}
-                            style={{ fontFamily: `'${f.id}', sans-serif` }}
-                          >
-                            {f.name}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => setTextSubTab('fonts')}
-                          className="px-2.5 py-1 bg-[#101218] border border-[#2a2f3d] text-xs rounded-lg text-purple-400 shrink-0 cursor-pointer"
-                        >
-                          All {FONTS_LIST.length} →
-                        </button>
-                      </div>
-
-                      {selectedTextObj && (
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] text-zinc-400 shrink-0">Duration</span>
-                          <input
-                            type="range"
-                            aria-label="Text duration"
-                            min={0.5}
-                            max={12}
-                            step={0.5}
-                            value={selectedTextObj.duration}
-                            onChange={(e) =>
-                              handleUpdateTextOverlay(
-                                selectedTextObj.id,
-                                { duration: Number(e.target.value) },
-                                false
-                              )
-                            }
-                            className="flex-1 studio-slider bg-[#2a2f3d]"
-                          />
-                          <span className="text-[10px] text-zinc-300 font-mono-tabular w-9 text-right">
-                            {selectedTextObj.duration.toFixed(1)}s
-                          </span>
-                        </div>
-                      )}
-                    </>
-                  )}
+                    )}
+                  </div>
                 </div>
                 );
               })()}
@@ -4552,7 +5217,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => audioImportInputRef.current?.click()}
-                      className="px-2.5 py-1 bg-[#2ee5c8] hover:bg-[#49ebd2] text-black text-[11px] font-bold rounded-lg flex items-center gap-1 shrink-0 cursor-pointer"
+                      className="px-2.5 py-1 bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] hover:brightness-110 text-white text-[11px] font-bold rounded-lg flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <FolderOpen size={12} />
                       <span>Import Audio</span>
@@ -4735,7 +5400,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 </div>
               )}
 
-              {/* OVERLAY & GALLERY PANEL */}
+              {/* OVERLAY & GALLERY PANEL (Clean Add Overlay -> Opens Gallery, no old recent grid) */}
               {activeTab === 'stickers' && (() => {
                 const overlayList = project.overlayClips || [];
                 const activeOverlay =
@@ -4743,64 +5408,40 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
 
                 return (
                   <div className="space-y-2.5" data-testid="overlay-tool-panel">
-                    {/* Hidden direct device gallery input */}
-                    <input
-                      ref={directGalleryInputRef}
-                      data-testid="direct-gallery-input"
-                      type="file"
-                      accept="image/*,video/*"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files && e.target.files.length > 0) {
-                          handleImportGalleryFiles(e.target.files);
-                          e.target.value = '';
-                        }
-                      }}
-                    />
-
-                    {/* Primary CapCut Overlay Actions: + Overlay | Gallery | + PNG | Stickers */}
                     <div className="flex items-center justify-between gap-1.5 flex-wrap">
                       <button
                         type="button"
                         onClick={() => setIsGalleryPickerOpen(true)}
-                        className="px-2.5 py-1 rounded-lg bg-[#2ee5c8] hover:bg-[#49ebd2] text-black text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
                       >
-                        <Plus size={12} strokeWidth={2.5} />
+                        <Plus size={13} strokeWidth={2.5} />
                         <span>Add overlay</span>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => directGalleryInputRef.current?.click()}
-                        className="px-2.5 py-1 rounded-lg bg-[#222228] hover:bg-[#2c2c34] border border-[#343640] text-zinc-100 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
-                      >
-                        <FolderOpen size={12} className="text-[#2ee5c8]" />
-                        <span>Gallery</span>
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => pngImportInputRef.current?.click()}
+                          className="px-2.5 py-1 rounded-lg bg-[#222228] hover:bg-[#2c2c34] border border-[#343640] text-zinc-100 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <Plus size={11} />
+                          <span>PNG</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => pngImportInputRef.current?.click()}
-                        className="px-2 py-1 rounded-lg bg-[#6a4b2a] hover:bg-[#7d5a34] text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
-                      >
-                        <Plus size={11} />
-                        <span>PNG</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setOverlaySubTab((prev) => (prev === 'media' ? 'stickers' : 'media'))
-                        }
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border shrink-0 cursor-pointer ${
-                          overlaySubTab === 'stickers'
-                            ? 'bg-white text-black border-white'
-                            : 'bg-[#1c1d22] text-zinc-300 border-[#2c2e38]'
-                        }`}
-                      >
-                        {overlaySubTab === 'stickers' ? 'Overlays' : `Stickers (${STICKER_LIBRARY.length})`}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOverlaySubTab((prev) => (prev === 'media' ? 'stickers' : 'media'))
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border shrink-0 cursor-pointer ${
+                            overlaySubTab === 'stickers'
+                              ? 'bg-white text-black border-white'
+                              : 'bg-[#1c1d22] text-zinc-300 border-[#2c2e38]'
+                          }`}
+                        >
+                          {overlaySubTab === 'stickers' ? 'Overlays' : `Stickers (${STICKER_LIBRARY.length})`}
+                        </button>
+                      </div>
                     </div>
 
                     {overlaySubTab === 'stickers' ? (
@@ -4828,7 +5469,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                 onClick={() => setSelectedOverlayId(ov.id)}
                                 className={`px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 shrink-0 border cursor-pointer ${
                                   activeOverlay.id === ov.id
-                                    ? 'bg-[#2ee5c8]/15 border-[#2ee5c8] text-white'
+                                    ? 'bg-purple-500/20 border-purple-500 text-white'
                                     : 'bg-[#1f2026] border-[#2e303a] text-zinc-300'
                                 }`}
                               >
@@ -4842,7 +5483,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           <div>
                             <div className="flex justify-between text-[10.5px] text-zinc-400 mb-1">
                               <span>Opacity</span>
-                              <span className="font-mono-tabular text-[#2ee5c8]">
+                              <span className="font-mono-tabular text-purple-300">
                                 {activeOverlay.opacity}%
                               </span>
                             </div>
@@ -4864,7 +5505,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           <div>
                             <div className="flex justify-between text-[10.5px] text-zinc-400 mb-1">
                               <span>Scale</span>
-                              <span className="font-mono-tabular text-[#2ee5c8]">
+                              <span className="font-mono-tabular text-purple-300">
                                 {activeOverlay.scale.toFixed(2)}x
                               </span>
                             </div>
@@ -4941,7 +5582,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                                   }
                                   className={`px-2 py-1 rounded text-[10.5px] capitalize shrink-0 border cursor-pointer ${
                                     activeOverlay.blendMode === mode
-                                      ? 'bg-[#2ee5c8]/20 border-[#2ee5c8] text-[#2ee5c8] font-semibold'
+                                      ? 'bg-purple-500/20 border-purple-500 text-purple-300 font-semibold'
                                       : 'bg-[#222228] border-[#32323a] text-zinc-300'
                                   }`}
                                 >
@@ -4963,42 +5604,14 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div className="space-y-2">
-                        <div className="text-[11px] text-zinc-400">
-                          Tap <span className="text-white font-medium">+ Add overlay</span> or{' '}
-                          <span className="text-[#2ee5c8] font-medium">Connect Gallery</span> to layer photos or videos
-                        </div>
-                        <div className="grid grid-cols-4 gap-2">
-                          {SAMPLE_VIDEOS.map((vid) => (
-                            <button
-                              key={vid.id}
-                              type="button"
-                              onClick={() =>
-                                addOverlayFromMediaItem({
-                                  id: `lib_${vid.id}`,
-                                  name: vid.name,
-                                  mediaType: 'image',
-                                  mediaUrl: vid.thumbnail,
-                                  thumbnailUrl: vid.thumbnail,
-                                  duration: vid.duration,
-                                  source: 'library',
-                                })
-                              }
-                              className="relative aspect-square rounded-lg overflow-hidden border border-[#2e3038] hover:border-[#2ee5c8] group cursor-pointer"
-                            >
-                              <img
-                                src={vid.thumbnail}
-                                alt={vid.name}
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover"
-                              />
-                              <span className="absolute inset-x-0 bottom-0 bg-black/65 text-[9.5px] text-white px-1 py-0.5 truncate">
-                                {vid.name}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsGalleryPickerOpen(true)}
+                        className="w-full py-3 rounded-xl bg-[#1b1c22] hover:bg-[#22242c] border border-dashed border-purple-500/50 text-xs text-zinc-200 font-semibold flex items-center justify-center gap-2 cursor-pointer transition"
+                      >
+                        <Image size={15} className="text-purple-400" />
+                        <span>Open Gallery to add photo or video overlay</span>
+                      </button>
                     )}
                   </div>
                 );
@@ -5130,7 +5743,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     <span className="text-xs text-zinc-300 font-semibold">
                       {currentSelectedClip.name} · Volume
                     </span>
-                    <span className="text-sm font-bold font-mono-tabular text-[#2ee5c8]">
+                    <span className="text-sm font-bold font-mono-tabular text-purple-300">
                       {currentSelectedClip.volume}%
                     </span>
                   </div>
@@ -5189,7 +5802,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           }}
                           className={`relative aspect-square rounded-xl overflow-hidden border-2 transition cursor-pointer ${
                             isCurrentCover
-                              ? 'border-[#2ee5c8] ring-1 ring-[#2ee5c8]'
+                              ? 'border-purple-500 ring-1 ring-purple-500'
                               : 'border-[#2c2e38] hover:border-zinc-400'
                           }`}
                         >
@@ -5212,13 +5825,73 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           )}
 
           {/* 4. CAPCUT CENTERED-PLAYHEAD TIMELINE MATCHING HTML INTERFACE (#sc, #lc, #ph, #plus) */}
-          {!isMediaPickerSheet && (
+          {!isMediaPickerSheet && !isTextSheet && !isBasicSheet && (
           <div className="relative bg-[#131313] border-t border-[#1e1e22] h-[252px] shrink-0 select-none overflow-hidden">
             {/* Top-left Timecode (#tm) — narrower than 50% so 00:00 ruler label at center playhead is never clipped */}
             <div className="absolute left-0 top-0 w-[calc(50%-22px)] h-[24px] pl-3.5 pt-0.5 bg-[#131313] z-30 flex items-center text-[11px] font-semibold tabular-nums">
               <span className="text-white">{formatTimecode(currentTime).slice(0, 5)}</span>
               <span className="text-[#777] font-normal ml-1">/ {formatTimecode(totalDuration).slice(0, 5)}</span>
             </div>
+
+            {/* Direct Timeline View Keyframe Controls (top-right of timeline header, clear of center 50% playhead) */}
+            {activeKeyframeClip && (
+              <div
+                data-testid="timeline-keyframe-bar"
+                className="absolute right-1.5 top-0 h-[24px] z-30 flex items-center gap-1 bg-[#131313]/95 pl-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleJumpToKeyframe('prev')}
+                  disabled={prevKeyframeTime === null}
+                  aria-label="Previous keyframe"
+                  title="Jump to previous keyframe"
+                  className="w-5 h-5 rounded bg-[#1b1c22] hover:bg-[#262832] border border-[#2c2e38] text-zinc-300 hover:text-white disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronLeft size={11} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="timeline-keyframe-toggle"
+                  onClick={() => handleAddKeyframe(true)}
+                  aria-label={isKeyframeAtCurrent ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}
+                  title={isKeyframeAtCurrent ? 'Remove keyframe at playhead' : 'Add keyframe at playhead'}
+                  className={`h-5 px-1.5 rounded text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                    isKeyframeAtCurrent
+                      ? 'bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] text-white border border-purple-400'
+                      : 'bg-[#1b1c22] hover:bg-[#262832] border border-[#2c2e38] text-zinc-200 hover:text-white'
+                  }`}
+                >
+                  <Diamond size={10} />
+                  <span>{isKeyframeAtCurrent ? '−' : '+'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleJumpToKeyframe('next')}
+                  disabled={nextKeyframeTime === null}
+                  aria-label="Next keyframe"
+                  title="Jump to next keyframe"
+                  className="w-5 h-5 rounded bg-[#1b1c22] hover:bg-[#262832] border border-[#2c2e38] text-zinc-300 hover:text-white disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronRight size={11} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="timeline-keyframe-panel-toggle"
+                  onClick={() => setActiveTab(activeTab === 'keyframe' ? 'none' : 'keyframe')}
+                  aria-label="Keyframe transforms"
+                  aria-pressed={activeTab === 'keyframe'}
+                  title="Edit keyframe Position, Scale & Rotation"
+                  className={`h-5 px-1.5 rounded text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                    activeTab === 'keyframe'
+                      ? 'bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] text-white border border-purple-400'
+                      : 'bg-[#1b1c22] hover:bg-[#262832] border border-[#2c2e38] text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <Key size={10} />
+                  <span>KF</span>
+                </button>
+              </div>
+            )}
 
             {/* Left Half Cover Column (#lc) covering left 50% with Mute clip, Cover tile, and 4 Track Icons */}
             <div className="absolute left-0 top-[24px] bottom-0 w-1/2 bg-[#131313] z-20 flex flex-col pr-3 pointer-events-auto">
@@ -5263,7 +5936,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   type="button"
                   onClick={() => {
                     setToolbarMenu('ovl');
-                    setActiveTab('stickers');
+                    setActiveTab('none');
                   }}
                   aria-label="Overlay track tools"
                   title="Overlay"
@@ -5407,14 +6080,47 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                           </div>
 
                           {clip.keyframes.map((kf, i) => {
-                            const relPct = ((kf.time - clip.startTime) / clip.duration) * 100;
-                            if (relPct < 0 || relPct > 100) return null;
+                            const relPct = Math.max(
+                              2,
+                              Math.min(98, ((kf.time - clip.startTime) / clip.duration) * 100)
+                            );
+                            if (kf.time < clip.startTime - 0.05 || kf.time > clip.startTime + clip.duration + 0.05) {
+                              return null;
+                            }
+                            const isActiveMarker =
+                              clip.id === activeKeyframeClip?.id && Math.abs(kf.time - currentTime) <= 0.15;
                             return (
-                              <div
-                                key={i}
-                                className="absolute z-20 bottom-1 w-2 h-2 bg-amber-400 rotate-45 border border-black"
+                              <button
+                                key={`${clip.id}-kf-${i}`}
+                                type="button"
+                                data-testid={`timeline-keyframe-${clip.id}-${i}`}
+                                aria-label={`Keyframe at ${kf.time.toFixed(1)}s`}
+                                title={`Keyframe at ${kf.time.toFixed(2)}s (drag to retime, click to edit)`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedClipId(clip.id);
+                                  setCurrentTime(kf.time);
+                                  setActiveTab('keyframe');
+                                }}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedClipId(clip.id);
+                                  setCurrentTime(kf.time);
+                                  setActiveTab('keyframe');
+                                  keyframeDragRef.current = {
+                                    clipId: clip.id,
+                                    index: i,
+                                    startClientX: e.clientX,
+                                    origTime: kf.time,
+                                    moved: false,
+                                  };
+                                }}
                                 style={{ left: `${relPct}%` }}
-                                title={`Keyframe at ${kf.time}s`}
+                                className={`absolute z-30 bottom-0.5 -translate-x-1/2 w-3 h-3 rotate-45 border transition cursor-ew-resize touch-none ${
+                                  isActiveMarker
+                                    ? 'bg-purple-400 border-white ring-2 ring-purple-500/80 scale-125'
+                                    : 'bg-purple-200 border-[#09090b] hover:bg-purple-400 hover:scale-125'
+                                }`}
                               />
                             );
                           })}
@@ -5880,8 +6586,188 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         />
       </div>
 
-      {/* 5. BOTTOM TOOLBAR (#tb #131313) WITH CONTEXTUAL SUB-MENUS MATCHING HTML */}
-      {!isMediaPickerSheet && (
+      {/* 5. CAPCUT SPLICE / BLEND SHEET BELOW TIMELINE (Image 2) OR BOTTOM TOOLBAR (#tb #131313) */}
+      {isBlendSheet ? (() => {
+        const overlayList = project.overlayClips || [];
+        const activeOverlay =
+          overlayList.find((o) => o.id === selectedOverlayId) || overlayList[0] || null;
+        const useOverlayTarget = blendTarget === 'overlay' && activeOverlay !== null;
+        const targetClip = activeOverlay && useOverlayTarget ? null : currentSelectedClip;
+        const activeBlendMode: BlendMode =
+          useOverlayTarget && activeOverlay
+            ? activeOverlay.blendMode
+            : targetClip?.blendMode || 'normal';
+        const activeBlendOpacity =
+          useOverlayTarget && activeOverlay
+            ? activeOverlay.opacity
+            : targetClip?.opacity ?? 100;
+        const baseBgThumb =
+          currentSelectedClip?.thumbnailUrl || SAMPLE_VIDEOS[0]?.thumbnail || '';
+        const fgThumb =
+          useOverlayTarget && activeOverlay
+            ? activeOverlay.thumbnailUrl || activeOverlay.mediaUrl || baseBgThumb
+            : SAMPLE_VIDEOS[1]?.thumbnail || baseBgThumb;
+
+        const handleSelectBlendMode = (mode: BlendMode) => {
+          if (useOverlayTarget && activeOverlay) {
+            handleUpdateOverlayClip(activeOverlay.id, { blendMode: mode }, true);
+          } else if (targetClip) {
+            const updatedClips = project.clips.map((c) =>
+              c.id === targetClip.id ? { ...c, blendMode: mode } : c
+            );
+            commitProjectChange(
+              { ...project, clips: updatedClips, updatedAt: Date.now() },
+              `Blend ${mode}`
+            );
+          }
+          playSoundEffect('sfx_pop');
+        };
+
+        const handleBlendOpacityChange = (val: number) => {
+          if (useOverlayTarget && activeOverlay) {
+            handleUpdateOverlayClip(activeOverlay.id, { opacity: val }, false);
+          } else if (targetClip) {
+            const updatedClips = project.clips.map((c) =>
+              c.id === targetClip.id ? { ...c, opacity: val } : c
+            );
+            commitProjectChange(
+              { ...project, clips: updatedClips, updatedAt: Date.now() },
+              'Adjust blend opacity',
+              { coalesceKey: `blendOpacity:${targetClip.id}` }
+            );
+          }
+        };
+
+        const filteredBlendPresets =
+          blendCategoryTab === 'All'
+            ? BLEND_MODE_PRESETS
+            : BLEND_MODE_CATEGORIES.find((c) => c.category === blendCategoryTab)?.modes ||
+              BLEND_MODE_PRESETS;
+
+        return (
+          <div
+            data-testid="capcut-blend-sheet"
+            className="bg-[#16171a] border-t border-[#26272e] flex flex-col shrink-0 z-20"
+          >
+            {/* Blend Category Tabs (All | Normal | Darken | Lighten | Contrast | Difference) */}
+            <div className="px-3 pt-2 flex items-center gap-2 overflow-x-auto no-scrollbar border-b border-[#23252c]">
+              {(['All', 'Normal', 'Darken', 'Lighten', 'Contrast', 'Difference'] as const).map(
+                (cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setBlendCategoryTab(cat)}
+                    className={`pb-1.5 text-[11px] font-semibold shrink-0 cursor-pointer relative ${
+                      blendCategoryTab === cat
+                        ? 'text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {cat}
+                    {blendCategoryTab === cat && (
+                      <span className="absolute left-0 right-0 bottom-0 h-[2px] rounded-full bg-purple-500" />
+                    )}
+                  </button>
+                )
+              )}
+            </div>
+
+            {/* Horizontal Blend Mode Preview Cards */}
+            <div className="px-3 pt-2.5 pb-2 flex items-start gap-2.5 overflow-x-auto no-scrollbar">
+              {filteredBlendPresets.map((preset) => {
+                const isSelectedMode = activeBlendMode === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectBlendMode(preset.id)}
+                    className="flex flex-col items-center gap-1 shrink-0 cursor-pointer group"
+                  >
+                    <div
+                      className={`w-[54px] h-[54px] rounded-lg relative overflow-hidden bg-[#0e0f12] border-2 transition ${
+                        isSelectedMode
+                          ? 'border-white shadow-md'
+                          : 'border-transparent group-hover:border-zinc-500'
+                      }`}
+                    >
+                      {baseBgThumb && (
+                        <img
+                          src={baseBgThumb}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                        />
+                      )}
+                      {fgThumb && (
+                        <img
+                          src={fgThumb}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                          style={{
+                            mixBlendMode: toCssMixBlendMode(preset.id),
+                            opacity: activeBlendOpacity / 100,
+                          }}
+                        />
+                      )}
+                    </div>
+                    <span
+                      className={`text-[10.5px] leading-tight whitespace-nowrap ${
+                        isSelectedMode ? 'text-white font-semibold' : 'text-zinc-400'
+                      }`}
+                    >
+                      {preset.name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Opacity Range Slider */}
+            <div className="px-5 py-2 flex items-center gap-3">
+              <input
+                type="range"
+                aria-label="Blend opacity"
+                min={0}
+                max={100}
+                value={activeBlendOpacity}
+                onChange={(e) => handleBlendOpacityChange(Number(e.target.value))}
+                className="flex-1 studio-slider bg-[#2b2d36]"
+              />
+              <span className="text-[11px] font-mono-tabular text-purple-300 w-9 text-right shrink-0">
+                {activeBlendOpacity}%
+              </span>
+            </div>
+
+            {/* Bottom Bar: Target toggle (if overlay exists), Centered "Splice", Right Check ✓ */}
+            <div className="h-11 px-3 border-t border-[#24252b] flex items-center justify-between">
+              <div className="w-24 flex items-center">
+                {activeOverlay && currentSelectedClip && (
+                  <button
+                    type="button"
+                    onClick={() => setBlendTarget((t) => (t === 'overlay' ? 'clip' : 'overlay'))}
+                    className="px-2 py-1 rounded-md bg-[#23242a] border border-[#32343e] text-[10px] font-medium text-purple-300 hover:text-white cursor-pointer"
+                  >
+                    {useOverlayTarget ? 'Overlay' : 'Clip'}
+                  </button>
+                )}
+              </div>
+              <span className="text-xs font-semibold text-white tracking-wide">Splice</span>
+              <div className="w-24 flex items-center justify-end">
+                <button
+                  type="button"
+                  data-testid="capcut-blend-confirm"
+                  aria-label="Confirm splice blend"
+                  onClick={() => setActiveTab('none')}
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-white hover:bg-[#25262c] cursor-pointer"
+                >
+                  <Check size={19} strokeWidth={2.2} />
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })() : !isMediaPickerSheet && !isTextSheet && (
         activeTab === 'edit' || toolbarMenu === 'edit' ? (
           <nav
             data-testid="edit-sub-toolbar"
@@ -5939,7 +6825,10 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveTab('effects')}
+                onClick={() => {
+                  setToolbarMenu('fx');
+                  setActiveTab('none');
+                }}
                 className="min-w-[54px] px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[#e6e6e6] hover:text-white transition flex flex-col items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Sparkles size={18} strokeWidth={1.8} />
@@ -5976,6 +6865,42 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setBlendTarget('clip');
+                  setActiveTab('blend');
+                }}
+                className={`min-w-[54px] px-1.5 py-1 rounded-lg text-[10.5px] font-medium transition flex flex-col items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                  isBlendSheet ? 'text-purple-400' : 'text-[#e6e6e6] hover:text-white'
+                }`}
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  aria-hidden="true"
+                >
+                  <circle cx="9.5" cy="12" r="5" />
+                  <circle cx="14.5" cy="12" r="5" />
+                </svg>
+                <span>Splice</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab(isBasicSheet ? 'none' : 'transform')}
+                className={`min-w-[54px] px-1.5 py-1 rounded-lg text-[10.5px] font-medium transition flex flex-col items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                  isBasicSheet ? 'text-purple-400' : 'text-[#e6e6e6] hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal size={18} strokeWidth={1.8} />
+                <span>Basic</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   if (currentSelectedClip) setTransitionClipId(currentSelectedClip.id);
                   setActiveTab('transitions');
                 }}
@@ -5992,6 +6917,19 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               >
                 <Move size={18} strokeWidth={1.8} />
                 <span>Transform</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab(activeTab === 'keyframe' ? 'none' : 'keyframe')}
+                className={`min-w-[58px] px-1.5 py-1 rounded-lg text-[10.5px] font-medium transition flex flex-col items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'keyframe'
+                    ? 'text-purple-300'
+                    : 'text-[#e6e6e6] hover:text-white'
+                }`}
+              >
+                <Key size={18} strokeWidth={1.8} />
+                <span>Keyframe</span>
               </button>
 
               <button
@@ -6147,7 +7085,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               type="button"
               onClick={() => {
                 setIsCaptionMode(false);
-                setTextSubTab('editor');
+                setTextSubTab('style');
                 setActiveTab('text');
               }}
               className="flex-1 min-w-[46px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
@@ -6171,25 +7109,49 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               type="button"
               onClick={() => {
                 setIsCaptionMode(false);
-                setTextSubTab('style');
+                setTextSubTab('effects');
                 setActiveTab('text');
               }}
               className="flex-1 min-w-[46px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
             >
               <Star size={17} strokeWidth={1.8} />
-              <span className="whitespace-nowrap">Text FX</span>
+              <span className="whitespace-nowrap">Effects</span>
             </button>
             <button
               type="button"
               onClick={() => {
                 setIsCaptionMode(false);
-                setTextSubTab('templates');
+                setTextSubTab('animations');
                 setActiveTab('text');
               }}
-              className="flex-1 min-w-[52px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
+              className="flex-1 min-w-[54px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
             >
               <Sparkles size={17} strokeWidth={1.8} />
-              <span>Templates</span>
+              <span>Animations</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsCaptionMode(false);
+                setTextSubTab('bubbles');
+                setActiveTab('text');
+              }}
+              className="flex-1 min-w-[48px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <Captions size={17} strokeWidth={1.8} />
+              <span>Bubbles</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsCaptionMode(false);
+                setTextSubTab('presets');
+                setActiveTab('text');
+              }}
+              className="flex-1 min-w-[46px] px-1 py-1 rounded-lg text-[10px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <LayoutGrid size={17} strokeWidth={1.8} />
+              <span>Presets</span>
             </button>
             {selectedTextId && (
               <>
@@ -6249,11 +7211,11 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               <span>Add captions</span>
             </button>
           </nav>
-        ) : toolbarMenu === 'ovl' ? (
+        ) : toolbarMenu === 'fx' ? (
           <nav
-            data-testid="overlay-sub-toolbar"
-            aria-label="Overlay tools"
-            className="bg-[#131313] flex items-center py-2 px-2 z-20 shrink-0 gap-1"
+            data-testid="effects-sub-toolbar"
+            aria-label="Effects tools"
+            className="bg-[#131313] flex items-center py-2 px-2 z-20 shrink-0 gap-2"
           >
             <button
               type="button"
@@ -6268,20 +7230,69 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setIsGalleryPickerOpen(true)}
-              className="min-w-[76px] px-2 py-1 rounded-lg text-[10.5px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 cursor-pointer"
+              onClick={() => setActiveTab('effects')}
+              className={`min-w-[68px] px-2.5 py-1 rounded-lg text-[10.5px] font-medium flex flex-col items-center gap-1 cursor-pointer ${
+                isEffectsToolActive ? 'text-purple-400' : 'text-[#e6e6e6] hover:text-white'
+              }`}
             >
-              <Image size={18} strokeWidth={1.8} />
-              <span>Add overlay</span>
+              <Star size={18} strokeWidth={1.8} />
+              <span>Effect</span>
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('stickers')}
-              className="min-w-[68px] px-2 py-1 rounded-lg text-[10.5px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 cursor-pointer"
+              onClick={() => setActiveTab('advance_effects')}
+              className={`min-w-[88px] px-2.5 py-1 rounded-lg text-[10.5px] font-medium flex flex-col items-center gap-1 cursor-pointer ${
+                isAdvanceEffectsToolActive
+                  ? 'text-purple-400'
+                  : 'text-[#e6e6e6] hover:text-white'
+              }`}
             >
               <Sparkles size={18} strokeWidth={1.8} />
-              <span>Manage</span>
+              <span>Advance effect</span>
             </button>
+          </nav>
+        ) : toolbarMenu === 'ovl' ? (
+          <nav
+            data-testid="overlay-sub-toolbar"
+            aria-label="Overlay tools"
+            className="bg-[#131313] flex items-center justify-between py-2 px-2 z-20 shrink-0 gap-2"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setToolbarMenu('root');
+                setActiveTab('none');
+              }}
+              aria-label="Back to main toolbar"
+              className="w-10 h-11 pr-1.5 border-r border-[#2a2a2a] text-[#e6e6e6] hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <ChevronLeft size={20} strokeWidth={2} />
+            </button>
+            <div className="flex-1 flex items-center justify-center">
+              <button
+                type="button"
+                onClick={() => setIsGalleryPickerOpen(true)}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#7c3aed] via-[#2e1065] to-[#09090b] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+              >
+                <Plus size={15} strokeWidth={2.5} />
+                <span>Add overlay</span>
+              </button>
+            </div>
+            <div className="w-14 flex items-center justify-end shrink-0">
+              {(project.overlayClips || []).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverlaySubTab('media');
+                    setActiveTab(activeTab === 'stickers' && overlaySubTab === 'media' ? 'none' : 'stickers');
+                  }}
+                  className="px-2 py-1 rounded-lg text-[10.5px] font-medium text-[#e6e6e6] hover:text-white flex flex-col items-center gap-1 cursor-pointer"
+                >
+                  <SlidersHorizontal size={17} strokeWidth={1.8} />
+                  <span>Adjust</span>
+                </button>
+              )}
+            </div>
           </nav>
         ) : (
           <nav
@@ -6293,9 +7304,11 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 item.id === 'color_grading'
                   ? isColorSidebarOpen
                   : item.id === 'captions'
-                  ? activeTab === 'text' && isCaptionMode
+                  ? isTextSheet && isCaptionMode
                   : item.id === 'text'
-                  ? activeTab === 'text' && !isCaptionMode
+                  ? isTextSheet && !isCaptionMode
+                  : item.id === 'effects'
+                  ? isEffectsNavActive
                   : activeTab === item.tab;
               return (
                 <button
@@ -6314,9 +7327,12 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                       setIsCaptionMode(false);
                       setToolbarMenu('text');
                       setActiveTab('text');
+                    } else if (item.id === 'effects') {
+                      setToolbarMenu('fx');
+                      setActiveTab('none');
                     } else if (item.id === 'overlay') {
                       setToolbarMenu('ovl');
-                      setActiveTab('stickers');
+                      setActiveTab('none');
                     } else if (item.id === 'captions') {
                       setIsCaptionMode(true);
                       setToolbarMenu('cap');

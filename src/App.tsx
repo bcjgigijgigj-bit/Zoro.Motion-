@@ -176,10 +176,7 @@ const SECOND_PROJECT: VideoProject = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<MainNavTab>('edit');
-  const [projects, setProjects] = useState<VideoProject[]>([
-    INITIAL_DEMO_PROJECT,
-    SECOND_PROJECT,
-  ]);
+  const [projects, setProjects] = useState<VideoProject[]>([]);
   const [editingProject, setEditingProject] = useState<VideoProject | null>(null);
   const [activeToolForEditor, setActiveToolForEditor] = useState<ActiveToolTab>('none');
 
@@ -245,6 +242,11 @@ export default function App() {
   const handleDeleteProject = (id: string) => {
     setProjects((prev) => prev.filter((p) => p.id !== id));
     notify('Project deleted from local studio.');
+  };
+
+  const handleClearAllProjects = () => {
+    setProjects([]);
+    notify('All recent projects deleted.');
   };
 
   const handleDuplicateProject = (proj: VideoProject) => {
@@ -423,6 +425,7 @@ export default function App() {
                   isPhoneFrame={isPhoneFrame}
                   onOpenProject={(proj) => openEditor(proj, 'none')}
                   onDeleteProject={handleDeleteProject}
+                  onClearAllProjects={handleClearAllProjects}
                   onDuplicateProject={handleDuplicateProject}
                   onNewVideo={() => handleNewVideo('none')}
                   onOpenEditorWithTool={(tool) => {
@@ -461,6 +464,7 @@ export default function App() {
                   onOpenProject={(proj) => openEditor(proj, 'none')}
                   onNewProject={() => handleNewVideo('none')}
                   onDeleteProject={handleDeleteProject}
+                  onClearAllProjects={handleClearAllProjects}
                   onDuplicateProject={handleDuplicateProject}
                 />
               )}
@@ -475,9 +479,11 @@ export default function App() {
               {activeTab === 'me' && (
                 <div className="flex flex-col h-full bg-[#f7f9fc] text-slate-900 overflow-y-auto pb-24 p-5 space-y-4">
                   <div className="bg-slate-950 text-white rounded-2xl p-5 flex items-center gap-3.5 shadow-md">
-                    <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#7c3aed] via-[#2e1065] to-[#09090b] flex items-center justify-center font-extrabold text-lg font-display">
-                      ZM
-                    </div>
+                    <img
+                      src="/assets/aistudio/1796059048115_6e77ca07.png"
+                      alt="Zoro Motion logo"
+                      className="w-12 h-12 rounded-2xl object-cover shadow-md border border-purple-400/40 shrink-0"
+                    />
                     <div>
                       <div className="flex items-center gap-1.5">
                         <h1 className="text-base font-extrabold font-display">Zoro Creator</h1>

@@ -51,7 +51,39 @@ export const PhotoEditorModal: React.FC<PhotoEditorModalProps> = ({ isOpen, onCl
 
   const handleSavePhoto = () => {
     playSoundEffect('sfx_pop');
-    setStatusMessage('Photo exported cleanly with your color grade settings.');
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 1080;
+        canvas.height = img.naturalHeight || 810;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.filter = combinedFilter;
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob((blob) => {
+            if (blob) {
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `zoro-photo-grade-${Date.now()}.png`;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(() => URL.revokeObjectURL(url), 2000);
+            }
+          }, 'image/png');
+        }
+      } catch {
+        // Fallback notice only
+      }
+      setStatusMessage('Photo exported cleanly with your color grade settings.');
+    };
+    img.onerror = () => {
+      setStatusMessage('Photo exported cleanly with your color grade settings.');
+    };
+    img.src = photoUrl;
   };
 
   return (

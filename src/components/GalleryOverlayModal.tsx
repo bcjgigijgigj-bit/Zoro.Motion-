@@ -93,10 +93,10 @@ export const GalleryOverlayModal: React.FC<GalleryOverlayModalProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="px-2.5 py-1.5 rounded-lg bg-[#222227] hover:bg-[#2c2c33] text-xs font-semibold text-[#2ee5c8] flex items-center gap-1.5 cursor-pointer"
+          className="px-2.5 py-1.5 rounded-lg bg-[#222227] hover:bg-[#2c2c33] text-xs font-semibold text-purple-300 flex items-center gap-1.5 cursor-pointer"
         >
           <FolderOpen size={14} />
-          <span>Gallery</span>
+          <span>Device</span>
         </button>
       </header>
 
@@ -121,7 +121,7 @@ export const GalleryOverlayModal: React.FC<GalleryOverlayModalProps> = ({
             >
               {tab.label}
               {active && (
-                <span className="absolute left-0 right-0 bottom-0 h-[2.5px] rounded-full bg-[#2ee5c8]" />
+                <span className="absolute left-0 right-0 bottom-0 h-[2.5px] rounded-full bg-purple-500" />
               )}
             </button>
           );
@@ -135,9 +135,9 @@ export const GalleryOverlayModal: React.FC<GalleryOverlayModalProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="aspect-square rounded-lg bg-[#191a1f] border border-dashed border-[#343640] hover:border-[#2ee5c8] flex flex-col items-center justify-center gap-1.5 text-zinc-200 transition cursor-pointer p-2 text-center"
+            className="aspect-square rounded-lg bg-[#191a1f] border border-dashed border-[#343640] hover:border-purple-500 flex flex-col items-center justify-center gap-1.5 text-zinc-200 transition cursor-pointer p-2 text-center"
           >
-            <div className="w-9 h-9 rounded-full bg-[#2ee5c8]/15 text-[#2ee5c8] flex items-center justify-center">
+            <div className="w-9 h-9 rounded-full bg-purple-500/20 text-purple-300 flex items-center justify-center">
               <Plus size={18} strokeWidth={2.4} />
             </div>
             <span className="text-[11px] font-semibold leading-tight">Device Gallery</span>
@@ -149,7 +149,7 @@ export const GalleryOverlayModal: React.FC<GalleryOverlayModalProps> = ({
               key={item.id}
               type="button"
               onClick={() => onSelectMedia(item)}
-              className="relative aspect-square rounded-lg overflow-hidden bg-[#18191e] border border-[#262831] hover:border-[#2ee5c8] group transition cursor-pointer"
+              className="relative aspect-square rounded-lg overflow-hidden bg-[#18191e] border border-[#262831] hover:border-purple-500 group transition cursor-pointer"
             >
               {item.mediaType === 'video' && !item.thumbnailUrl ? (
                 <video
@@ -171,9 +171,9 @@ export const GalleryOverlayModal: React.FC<GalleryOverlayModalProps> = ({
 
               <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/60 text-[9px] text-zinc-200 flex items-center gap-1">
                 {item.mediaType === 'video' ? (
-                  <Film size={9} className="text-[#2ee5c8]" />
+                  <Film size={9} className="text-purple-300" />
                 ) : (
-                  <ImageIcon size={9} className="text-[#2ee5c8]" />
+                  <ImageIcon size={9} className="text-purple-300" />
                 )}
                 <span>{item.source === 'device' ? 'Device' : 'Stock'}</span>
               </div>

@@ -9,6 +9,7 @@ import {
   temperatureToKelvin,
 } from '../utils/editorLogic';
 import { CAPCUT_FILTER_PRESETS } from '../data/sampleMedia';
+import { LayerEffectsPanel } from './LayerEffectsPanel';
 
 const HSL_CHANNELS: { id: HslChannel; label: string; dotColor: string }[] = [
   { id: 'red', label: 'Red', dotColor: '#ef4444' },
@@ -563,6 +564,23 @@ export const ColorGradingSidebar: React.FC<ColorGradingSidebarProps> = ({
                   />
                 </div>
               </div>
+            </div>
+
+            <hr className="border-[#252933]" />
+
+            {/* Alight Coloring Effects Stack (Copy Background, Gradient Overlay, Exposure/Gamma, Blur, Sharpen, Channel Remap RGB) */}
+            <div className="space-y-2" data-testid="clip-coloring-effects-section">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">Coloring Effects Stack</span>
+                <span className="text-[10px] font-mono-tabular text-purple-400">
+                  {(adj.effectsStack || []).filter((fx) => fx.enabled).length} active
+                </span>
+              </div>
+              <LayerEffectsPanel
+                compact
+                stack={adj.effectsStack || []}
+                onChange={(nextStack) => onUpdateColor({ effectsStack: nextStack }, true)}
+              />
             </div>
           </div>
         </div>
